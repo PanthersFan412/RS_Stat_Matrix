@@ -1334,6 +1334,11 @@ def matchup(L, line, al, mean):
     return [x * min(1.35, max(.65, 1 + s * (a / m - 1))) if m > 0 else x for x, a, m in zip(line, al, mean)]
 
 
+def root(x):
+    """A square root that never fails: a variance that comes out just below zero counts as zero."""
+    return math.sqrt(max(0.0, x))
+
+
 def chance_over(m, var, line):
     """Chance of going over: a bell curve for big totals, a counting distribution for small ones. A tie on a whole number is left out."""
     m, var = max(m, .02), max(var, .02)
@@ -1341,8 +1346,8 @@ def chance_over(m, var, line):
         var = max(var, m * 1.02)
     tie = float(line).is_integer()
     if m > 12:
-        up = .5 * math.erfc((line + (.5 if tie else 0) - m) / math.sqrt(2 * var))
-        lo = .5 * math.erfc((m - line + (.5 if tie else 0)) / math.sqrt(2 * var))
+        up = .5 * math.erfc((line + (.5 if tie else 0) - m) / root(2 * var))
+        lo = .5 * math.erfc((m - line + (.5 if tie else 0)) / root(2 * var))
         return up / (up + lo)
     r = m * m / (var - m)
     q = r / (r + m)
@@ -1364,7 +1369,7 @@ def spread(L, p, key, phi, m):
     x = [dot(vec, g[4:]) for g in p["f"]]
     a = sum(x) / len(x)
     own = sum((q - a) ** 2 for q in x) / (len(x) - 1) if len(x) > 1 else 0
-    return (own * len(x) + 8 * phi * m) / (len(x) + 8)
+    return max(0.0, own * len(x) + 8 * phi * max(0.0, m)) / (len(x) + 8)  # a plus/minus projection can be below zero, a swing can't
 
 
 def log_chance(m, var, line):
@@ -1453,7 +1458,7 @@ def model_at(L, p, key, phi, m, line, M):
 
 def margin_of_error(L, p, key, phi, m):
     """The standard error behind a projection: the player's game-to-game swing, divided by the square root of the games it is read from."""
-    return math.sqrt(spread(L, p, key, phi, m) / max(1, len(p["f"])))
+    return root(spread(L, p, key, phi, m) / max(1, len(p["f"])))
 
 
 def sort_board(rows, near):
@@ -1643,7 +1648,7 @@ SD = {"NFL": (13, 13.5), "NBA": (13.5, 18), "NHL": (2.4, 2.3), "MLB": (4.3, 4.3)
 HOME = {"NFL": 1.5, "NBA": 2.2, "NHL": .15, "MLB": .1}
 FULL_MOVE = {"NFL": (1.5, 2), "NBA": (2, 4), "NHL": (1, .5), "MLB": (1, .5)}  # a spread or total move that earns all of its points
 clip = lambda x: max(-1, min(1, x))
-bell = lambda z: .5 * math.erfc(-z / math.sqrt(2))
+bell = lambda z: .5 * math.erfc(-z / root(2))
 
 
 def grade_game(g, S, split, out):
@@ -1813,7 +1818,7 @@ def build(hist, sp, games, inj, props, wins):
                 i = here and find(r["player"], MARKETS[L][r["stat"]][1], here["id"])
                 g = i is not None and nxt.get(P[i]["t"])
                 if g and same_game(g[0], r["ev"]):
-                    steps[i, r["stat"]][r["line"]] = [round((r["bid"] + r["ask"]) / 200, 4), r["bid"], r["ask"]]
+                    steps[i, r["stat"]][r["line"]] = [min(.999, max(.001, round((r["bid"] + r["ask"]) / 200, 4))), r["bid"], r["ask"]]
         # Sportsbook and PrizePicks lines, by player and stat
         found, books, ladder = collections.defaultdict(list), collections.defaultdict(dict), collections.defaultdict(dict)
         for at, r in src:  # The Odds API comes second, so its price wins where both have one

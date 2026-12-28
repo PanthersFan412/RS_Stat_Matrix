@@ -81,6 +81,7 @@ footer{border-top:1px solid var(--line);padding-block:24px 50px}footer li{margin
 // ---------- Maths. Chances run from 0 to 1, odds are American. ----------
 const FLEX = .5434, POWER = .5774;
 const PAY = { Power: { 2: { 2: 3 }, 3: { 3: 6 }, 4: { 4: 10 }, 5: { 5: 20 }, 6: { 6: 37.5 } }, Flex: { 2: { 1: .5, 2: 2 }, 3: { 2: 1, 3: 3 }, 4: { 3: 1.5, 4: 6 }, 5: { 3: .4, 4: 2, 5: 10 }, 6: { 4: .4, 5: 2, 6: 25 } } };
+const root = x => Math.sqrt(Math.max(0, x)); // a variance just below zero counts as zero
 const mean = a => a.reduce((x, y) => x + y, 0) / (a.length || 1), dot = (w, v) => w.reduce((s, x, i) => s + x * (v[i] || 0), 0);
 const sampVar = v => { const m = mean(v); return v.length > 1 ? v.reduce((s, x) => s + (x - m) ** 2, 0) / (v.length - 1) : 0; };
 const dec = a => a > 0 ? 1 + a / 100 : 1 + 100 / -a, imp = a => 1 / dec(a), amer = p => { p = Math.min(.995, Math.max(.005, p)); return p >= .5 ? Math.round(-100 * p / (1 - p)) : Math.round(100 * (1 - p) / p); };
@@ -91,7 +92,7 @@ const feeOf = (app, x) => app === 'Kalshi' ? .07 * x * (1 - x) : app === 'Novig'
 // Same as chance_over in update_data.py: a bell curve for big totals, a counting distribution for small ones
 function chanceOver(m, v, line) {
   m = Math.max(m, .02); v = Math.max(v, .02, m <= 12 ? m * 1.02 : 0); const tie = Number.isInteger(line);
-  if (m > 12) { const n = tie ? .5 : 0, up = phi((m - line - n) / Math.sqrt(v)), lo = phi((line - n - m) / Math.sqrt(v)); return up / (up + lo); }
+  if (m > 12) { const n = tie ? .5 : 0, up = phi((m - line - n) / root(v)), lo = phi((line - n - m) / root(v)); return up / (up + lo); }
   const r = m * m / (v - m), q = r / (r + m); let x = q ** r, under = 0, push = 0;
   for (let i = 0; i <= Math.floor(line); i++) { if (i) x *= (r + i - 1) / i * (1 - q); if (tie && i === line) push = x; else under += x; }
   return Math.max(0, 1 - under - push) / (1 - push);
@@ -146,7 +147,7 @@ const grp = (s, pos) => s === 'NBA' ? '*' : s === 'NHL' && /W$/.test(pos) ? 'W' 
 function fxRules(sport, mode, players) {
   const P = FXPTS[sport]; if (sport === 'NHL' && mode === 'bang') return { S: { w: [0, 0, 0, 1, 1, 1, 0], c: 0 } };
   const base = { S: { w: P.S({ ppr: 1, half: .5 }[mode] || 0), c: 0 }, ...(P.G ? { G: { w: P.G(), c: 0 } } : {}) }; if (mode !== 'cat' && mode !== 'roto') return base;
-  const out = {}, sd = v => Math.sqrt(mean(v.map(x => (x - mean(v)) ** 2))) || 1;
+  const out = {}, sd = v => root(mean(v.map(x => (x - mean(v)) ** 2))) || 1;
   for (const [k, size, plain, rates] of sport === 'NBA' ? [['S', 156, [[0, 1], [1, 1], [6, 1], [7, 1], [8, 1], [9, 1], [10, -1]], [[[2], 3, 1], [[4], 5, 1]]]] : [['S', 168, [[2, 1], [3, 1], [4, 1], [5, 1]], [[[1], 0, 1]]], ['G', 108, [[4, 1], [5, 1], [7, 1]], [[[2], 0, -1], [[1, 3], 0, -1]]]]) {
     const n = base[k].w.length, pool = players.filter(p => p.k === k).map(p => p.a).sort((a, b) => dot(base[k].w, b) - dot(base[k].w, a)).slice(0, size), w = Array(n).fill(0); let c = 0;
     if (pool.length < 5) { out[k] = base[k]; continue; }
@@ -168,11 +169,11 @@ function fxModel(sport, mode, L) {
 const fxPts = (M, p, row) => dot(M.R[p.k].w, row.slice(4)) + M.R[p.k].c;
 function fxProject(M, p, opp) {
   const r = M.R[p.k]; if (!r) return null; const line = vsOpp(p.l, opp && M.L.al[opp]?.[p.p], M.lg[p.p], M.L.set[2]), m = dot(r.w, line) + r.c, v = p.g.map(x => fxPts(M, p, x));
-  const sd = Math.sqrt((sampVar(v) * v.length + M.sd[p.k](m) * 8) / (v.length + 8)), [lo, mid, hi] = FXQ[M.sport].map(z => m + z * sd); return { m, lo, mid, hi, sd, line, adj: m - dot(r.w, p.l) - r.c };
+  const sd = root((sampVar(v) * v.length + M.sd[p.k](m) * 8) / (v.length + 8)), [lo, mid, hi] = FXQ[M.sport].map(z => m + z * sd); return { m, lo, mid, hi, sd, line, adj: m - dot(r.w, p.l) - r.c };
 }
 function fxVerdict(M, p, x) {
   const l = M.lvl[grp(M.sport, p.p)]; if (!l) return null; const [must, start] = l; if (x.m >= must) return 'must';
-  if (x.m >= start) return x.sd > Math.sqrt(M.sd[p.k](x.m)) * 1.05 && x.lo < start - (must - start) * 2 ? 'boom' : 'flex';
+  if (x.m >= start) return x.sd > root(M.sd[p.k](x.m)) * 1.05 && x.lo < start - (must - start) * 2 ? 'boom' : 'flex';
   return x.hi >= must && x.m >= start - (must - start) * .5 ? 'boom' : 'sit';
 }
 /* A 1 to 10 grade for the over: last 10 games 45%, matchup 35%, head to head 20%. Hit rates are pulled toward even so one good night can't carry it. */
@@ -214,9 +215,9 @@ const statsOf = p => Object.entries(D.markets[p.sp]).filter(([k, m]) => m.kind =
 const PX = ['total', 'base', 'def', 'env', 'side', 'h2h'], partOf = (p, s, k) => { const x = p.x?.[PX.indexOf(k)]; return x ? dot(mk(p, s).v, x) : null; }, projOf = (p, s) => partOf(p, s, 'total') ?? dot(mk(p, s).v, p.l);
 // How much this stat swings from game to game: the player's last 20 games, steadied by what is usual for the stat
 const whole = p => p.cut ? p.g.filter((_, i) => !p.cut.includes(i)) : p.g; // without the partial games
-const varOf = (p, s, m) => { const v = vals(p, s, whole(p)); return (sampVar(v) * v.length + 8 * D.leagues[p.sp].phi[s] * m) / (v.length + 8); };
+const varOf = (p, s, m) => { const v = vals(p, s, whole(p)); return Math.max(0, sampVar(v) * v.length + 8 * D.leagues[p.sp].phi[s] * Math.max(0, m)) / (v.length + 8); };
 // The projection with its margin of error (one standard error), and how wild the player is next to others on this stat
-function projInfo(p, s) { const m = projOf(p, s), v = varOf(p, s, m), se = Math.sqrt(v / Math.max(1, Math.min(20, whole(p).length))), q = v / (D.leagues[p.sp].phi[s] * Math.max(.05, m)); return { m, v, se, lo: m - se, hi: m + se, sd: Math.sqrt(v), vol: q > 1.35 ? 'High Variance' : q < .8 ? 'Steady' : 'Moderate' }; }
+function projInfo(p, s) { const m = projOf(p, s), v = varOf(p, s, m), se = root(v / Math.max(1, Math.min(20, whole(p).length))), q = v / (D.leagues[p.sp].phi[s] * Math.max(.05, m)); return { m, v, se, lo: m - se, hi: m + se, sd: root(v), vol: q > 1.35 ? 'High Variance' : q < .8 ? 'Steady' : 'Moderate' }; }
 const dg = m => Math.abs(m) < 3 ? 2 : 1, projTxt = x => `${f1(x.m, dg(x.m))} ± ${f1(x.se, dg(x.m))}`;
 // Our own chance next to the market's at one line. With no market, a standard line is compared with 50%
 function edgeOf(p, s, line, M, std) { const x = projInfo(p, s), mo = modelAt(x.m, x.v, line, M, s === 'pm'), f = M && fairAt(M, line, D.leagues[p.sp].phi[s]), b = f ? f.p : std ? .5 : null; return { ...x, over: mo, market: f, e: b == null ? null : Math.abs(mo - b), side: mo >= (b ?? .5) ? 'Over' : 'Under' }; }
