@@ -16,7 +16,7 @@ It writes two files next to itself:
 
 Every feed is wrapped in try/except: if one is down, the others still update and the website shows which one failed.
 """
-import json, os, re, time, math, html, unicodedata, collections, urllib.request, urllib.error, urllib.parse
+import json, os, re, time, math, html, difflib, functools, unicodedata, collections, urllib.request, urllib.error, urllib.parse
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 
@@ -31,10 +31,10 @@ FLEX, POWER = .5434, .5774
 
 # The numbers kept for each player and game. S is every skater, hitter and player; G is goalies and pitchers,
 # K is kickers and D is NFL defenders. When this list changes, raise CACHE so the season is read again once.
-CACHE = 3
+CACHE = 4
 COL = {
     "NBA": {"S": ["pts", "fg3", "fgm", "fga", "ftm", "fta", "reb", "ast", "stl", "blk", "tov", "fg3a", "oreb", "dreb", "pf"]},
-    "NHL": {"S": ["g", "a", "ppp", "sog", "hit", "blk", "pm", "toi", "fow"], "G": ["w", "ga", "sv", "so"]},
+    "NHL": {"S": ["g", "a", "ppp", "sog", "hit", "blk", "pm", "toi", "fow", "pptoi"], "G": ["w", "ga", "sv", "so"]},
     "NFL": {"S": ["py", "ptd", "int", "ry", "rtd", "rec", "recy", "retd", "fl", "cmp", "att", "tgt", "car", "lrec", "lrush", "two", "frtd"], "K": ["fg", "xp", "fg40", "fg50", "fgx", "xpx"], "D": ["tkl", "solo", "sack"]},
     "MLB": {"S": ["ab", "h", "r", "hr", "rbi", "sb", "bb", "k", "tb", "dbl", "tpl"], "G": ["outs", "h", "er", "bb", "k", "w", "l", "sv", "st", "qs"]},
 }
@@ -95,7 +95,7 @@ MARKETS = {
         "fs": ("Fantasy score", "S", {"py": .04, "ptd": 4, "int": -1, "ry": .1, "rtd": 6, "rec": 1, "recy": .1, "retd": 6, "fl": -1, "two": 2, "frtd": 6}, ["fantasy score", "fantasy points"], None),
         "kfs": ("Kicker fantasy score", "K", {"fg": 3, "fg40": 1, "fg50": 2, "xp": 1, "fgx": -1, "xpx": -1}, ["kicker fantasy score"], None),
         "pry": ("Pass+Rush yards", "S", {"py": 1, "ry": 1}, ["pass+rush yds", "pass+rush yards"], None),
-        "rrtd": ("Rush+Rec TDs", "S", {"rtd": 1, "retd": 1}, ["rush+rec tds", "rush+reception tds"], None),
+        "rrtd": ("Rush+Rec TDs", "S", {"rtd": 1, "retd": 1}, ["rush+rec tds", "rush+reception tds", "anytime tds", "anytime td"], None),
         "lrec": ("Longest reception", "S", {"lrec": 1}, ["longest reception", "longest rec"], None),
         "lrush": ("Longest rush", "S", {"lrush": 1}, ["longest rush"], None),
         "kp": ("Kicking points", "K", {"fg": 3, "xp": 1}, ["kicking points"], None),
@@ -158,6 +158,13 @@ APIPROP = {
 # PrizePicks props The Odds API sells and no sportsbook has. They are bought first, but only when ParlayAPI did not bring them.
 NICHE = {"NBA": ["fs"], "NHL": ["toi"], "NFL": [], "MLB": ["fs"]}
 
+# Props The Odds API also sells at other lines, as a separate market with _alternate on the end. FanDuel lists NHL points and assists only there.
+ALTERNATE = {"NBA": {"pts", "reb", "ast", "pra", "fg3", "pr", "pa", "ra", "stl", "blk", "tov"}, "NHL": {"sog", "pts", "a", "blk", "sv", "ppp"},
+             "NFL": {"recy", "ry", "py", "rec", "cmp", "att", "car", "ptd", "int", "rry", "pry", "lrec", "lrush", "kp", "tkl", "solo", "sack"}, "MLB": {"k", "h", "tb", "hrr", "outs", "er", "hr", "r", "rbi", "1b", "dbl", "bb", "hk", "ha", "bba"}}
+ALT_ONLY = {"NHL": {"pts", "a"}}
+NO_PINNACLE = {"NBA": {"pr", "pa", "ra", "stk", "tov"}}  # Pinnacle does not price these, so they are only bought where FanDuel is missing
+ONE_SIDED = 1.07  # a price with no other side to compare it with: about this much of it is FanDuel's margin
+
 status = {}  # feed: {ok, note, at}
 
 
@@ -211,14 +218,34 @@ def minutes(x):
     return round(int(q[0]) + int(q[1]) / 60, 1) if len(q) == 2 and q[0].isdigit() and q[1].isdigit() else 0
 
 
+# Short first names and the long form they are filed under. index.html has the same list.
+NICK = {short: full for full, shorts in {
+    "nicholas": "nic nick nicolas nikolas", "alexander": "alex alexandre aleksander", "matthew": "matt", "mitchell": "mitch", "cameron": "cam", "michael": "mike", "joshua": "josh", "christopher": "chris",
+    "daniel": "dan danny", "zachary": "zach zack zac", "jacob": "jake", "benjamin": "ben", "samuel": "sam", "anthony": "tony", "gregory": "greg", "jonathan": "jon johnny", "joseph": "joe", "william": "will bill",
+    "robert": "rob bob bobby robbie", "patrick": "pat", "thomas": "tom tommy", "timothy": "tim", "maxim": "max maxime", "gabriel": "gabe", "nathaniel": "nate nathan", "kenneth": "ken kenny", "edward": "ed eddie",
+    "steven": "steve stephen", "vincent": "vince vinnie", "theodore": "teddy", "marquise": "hollywood", "herbert": "herb", "ronald": "ron ronnie", "yegor": "egor", "evgeny": "evgeni evgenii", "dmitri": "dmitry dmitriy"}.items() for short in shorts.split()}
+
+
 def clean(n):
-    """One spelling for a name: no accents, dots, Jr. or III."""
-    n = unicodedata.normalize("NFKD", n or "").encode("ascii", "ignore").decode().lower().replace("-", " ")
-    return re.sub(r"\s+", " ", re.sub(r"\b(jr|sr|ii|iii|iv)\b|[^a-z ]", "", n)).strip()
+    """One spelling for a name: no accents, dots, Jr. or III, 'P.J.' and 'P. J.' as 'pj', and long first names for short ones."""
+    n = re.sub(r"\(.*?\)", " ", unicodedata.normalize("NFKD", n or "").encode("ascii", "ignore").decode().lower()).replace("-", " ")
+    w = re.sub(r"\b(jr|sr|ii|iii|iv)\b|[^a-z ]", "", n).split()
+    while len(w) > 2 and len(w[0]) <= 2 and len(w[1]) == 1:
+        w[:2] = [w[0] + w[1]]
+    return " ".join([NICK.get(w[0], w[0]), *w[1:]]) if w else ""
+
+
+def alike(a, b):
+    """Two cleaned names that are most likely one player: the same last name, and first names that start alike or nearly match."""
+    a, b = a.split(), b.split()
+    if len(a) < 2 or len(b) < 2 or a[-1] != b[-1] or a[0][0] != b[0][0]:
+        return False
+    x, y = sorted((a[0], b[0]), key=len)
+    return y.startswith(x[:3]) or difflib.SequenceMatcher(None, x, y).ratio() >= .75
 
 
 WORD = {"pts": "points", "rebs": "rebounds", "reb": "rebounds", "asts": "assists", "ast": "assists", "yds": "yards", "blks": "blocks", "stls": "steals", "tds": "td", "touchdowns": "td", "passing": "pass", "rushing": "rush",
-        "receiving": "rec", "reception": "rec", "receptions": "rec", "attempts": "att", "attempted": "att", "face": "faceoffs", "offs": "", "threes": "3", "pt": "", "pointers": "", "two": "2", "and": "", "plus": "", "player": "", "batter": "hitter", "o": "", "u": ""}
+        "receiving": "rec", "reception": "rec", "receptions": "rec", "attempts": "att", "attempted": "att", "face": "faceoffs", "offs": "", "threes": "3", "three": "3", "goalie": "", "made3": "3", "pt": "", "pointers": "", "two": "2", "and": "", "plus": "", "player": "", "batter": "hitter", "o": "", "u": ""}
 
 
 def words(name):
@@ -231,6 +258,7 @@ CODES = {L: {v: k for k, v in M.items()} for L, M in APIPROP.items()}
 
 
 def stat_of(L, name):
+    name = re.sub(r"_(alternate|alt)$|^(alternate|alt)_", "", name or "", flags=re.I)
     return CODES[L].get(name) or NAMES[L].get(words(name))
 
 
@@ -282,6 +310,9 @@ def add_player(S, L, pid, name, team, pos, kind, row):
     p["n"], p["t"] = name, team
     p["c"][pos] = p["c"].get(pos, 0) + 1
     p["g"].append(row)
+    made = S.setdefault("made", {}).setdefault(team, {}).setdefault(kind, [0] * (len(row) - 4))  # the whole team's own numbers
+    for i, x in enumerate(row[4:]):
+        made[i] = round(made[i] + x, 1)
     s = p["s"] or [0] * (len(row) - 2)  # games, usage, then every stat
     p["s"] = [round(a + b, 1) for a, b in zip(s, [1] + row[3:])]
     if len(p["g"]) > 45:  # nothing older changes a projection
@@ -310,8 +341,12 @@ def add_game(L, S, j):
         return False
     other = {a: b for a, b in (list(T), list(T)[::-1])}
     for t in T:  # points scored and allowed, for the team side of the game grades
-        x = S.setdefault("res", {}).setdefault(T[t]["a"], [0, 0, 0])
+        x = S.setdefault("res", {}).setdefault(T[t]["a"], [0, 0, 0, 0, 0, 0])
         x[0], x[1], x[2] = x[0] + T[t]["score"], x[1] + T[other[t]]["score"], x[2] + 1
+        if T[t]["home"]:  # runs or points in home games, by both teams: how much the building adds
+            x[3], x[4] = x[3] + T[t]["score"] + T[other[t]]["score"], x[4] + 1
+        else:
+            x[5] += T[t]["score"] + T[other[t]]["score"]
     plays = j.get("plays", [])
     ppp = collections.Counter()
     if L == "NHL":
@@ -360,7 +395,7 @@ def add_game(L, S, j):
                         if toi:
                             goalies.append((toi, pid, name, v))
                     elif pos in ("C", "LW", "RW", "D"):
-                        vec = [num(v.get("goals")), num(v.get("assists")), ppp[pid], num(v.get("shotsTotal")), num(v.get("hits")), num(v.get("blockedShots")), num(v.get("plusMinus")), toi, num(v.get("faceoffsWon"))]
+                        vec = [num(v.get("goals")), num(v.get("assists")), ppp[pid], num(v.get("shotsTotal")), num(v.get("hits")), num(v.get("blockedShots")), num(v.get("plusMinus")), toi, num(v.get("faceoffsWon")), minutes(v.get("powerPlayTimeOnIce"))]
                         add_player(S, L, pid, name, t["a"], pos, "S", head + [toi] + vec)
                         add_allowed(S, o["a"], pos, vec)
                 elif L == "NFL":
@@ -753,8 +788,9 @@ def pull_parlay(hist, slate, left):
                 if not name or x.get("line") is None or not who:
                     continue
                 g = find_game(slate, L, x.get("home_team"), x.get("away_team"), x.get("commence_time"))
-                if not g or book == "prizepicks" and str(x.get("odds_type") or "standard").lower() != "standard":
-                    continue  # goblins and demons pay differently, so the break-evens do not fit them
+                tag = {"standard": "S", "goblin": "G", "demon": "D"}.get(str(x.get("odds_type") or "standard").lower())
+                if not g or book == "prizepicks" and not tag:
+                    continue  # promotions, with a line that is only there to be given away
                 part = x.get("period") not in (None, "FULL", "UNKNOWN", "full")  # a quarter, half or period
                 both = " + " in who or "combo" in name.lower()  # two players added together
                 key = None if part else stat_of(L, re.sub(r"_?\(?combo\)?", "", name, flags=re.I) if both else name)
@@ -764,14 +800,15 @@ def pull_parlay(hist, slate, left):
                     sides = {only.get(str(q).lower()) for q in x.get("allowed_sides") or []} - {None}
                     side = sides.pop() if len(sides) == 1 else "O" if x.get("under_available") is False else None
                     if key and not both:
-                        out.append(["P", who, key, float(x["line"]), g["id"], side])
-                    else:  # still shown on the website, with a rating when it is two players we have games for
+                        out.append(["P", who, key, float(x["line"]), g["id"], side, tag])
+                    elif tag == "S":  # still shown on the website, with a rating when it is two players we have games for
                         label = re.sub(r"^player_", "", name).replace("_", " ") + (f", {x['period']}" if part and str(x["period"]).lower() not in name.lower() else "")
                         out.append(["X", who, label[:1].upper() + label[1:], float(x["line"]), g["id"], side, key if both else None])
-                elif book == "fanduel" and o and u and key and not both:
-                    out.append(["F", who, key, float(x["line"]), g["id"], o, u])
+                elif book == "fanduel" and o and key and not both:
+                    out.append(["F", who, key, float(x["line"]), g["id"], o, u or None])
             store.setdefault(L, {}).update(at=stamp(), rows=out)
-            done.append(f"{L} {sum(r[0] in 'PX' for r in out)} PrizePicks lines of {len({r[2] for r in out if r[0] in 'PX'})} kinds")
+            kinds = collections.Counter(r[6] for r in out if r[0] == "P")
+            done.append(f"{L} {sum(r[0] in 'PX' for r in out)} PrizePicks lines of {len({r[2] for r in out if r[0] in 'PX'})} kinds, {kinds['G']} goblins and {kinds['D']} demons")
         except (ApiError, KeyError, TypeError, ValueError, AttributeError) as e:
             trouble.append(f"{L} props: {e}")
             if "refused" in str(e) or "credits" in str(e):
@@ -828,19 +865,35 @@ def pull_odds(hist, slate, left, props_only, props_cap):
     soon = [g for g in slate if (when(g["start"]) - NOW).total_seconds() < 10800]
     if FORCE:
         soon = slate
-    fresh = lambda g: g["id"] in store["props"] and not FORCE and (NOW - when(store["props"][g["id"]]["at"])).total_seconds() < 12 * 3600
+    fresh = lambda g: g["id"] in store["props"] and not FORCE and (NOW - when(store["props"][g["id"]]["at"])).total_seconds() < 3 * 3600  # prices past BOOK_AGE are not used, so they are bought again
     want = []
     for g in soon:
         if fresh(g):
             continue
-        rows = [r for r in store["parlay"].get(g["sport"], {}).get("rows", []) if r[0] == "P"]
-        n, have = collections.Counter(r[2] for r in rows if r[4] == g["id"]), {r[2] for r in rows}
-        for i, (k, name) in enumerate(APIPROP[g["sport"]].items()):
-            if k in OWN[g["sport"]]:
-                if k in NICHE[g["sport"]] and k not in have:
+        L = g["sport"]
+        rows = [r for r in store["parlay"].get(L, {}).get("rows", []) if r[4] == g["id"] or r[0] == "P"]
+        have = {r[2] for r in rows if r[0] == "P"}
+        rows = [r for r in rows if r[4] == g["id"]]
+        fd, fdl = {(clean(r[1]), r[2]) for r in rows if r[0] == "F"}, {(clean(r[1]), r[2], r[3]) for r in rows if r[0] == "F"}
+        n, m = collections.Counter(), collections.Counter()  # how many PrizePicks lines each prop, and its other lines, would settle
+        for r in rows:
+            if r[0] != "P":
+                continue
+            who, k = clean(r[1]), r[2]
+            if (r[6] if len(r) > 6 else "S") == "S":
+                n[k] += k not in NO_PINNACLE.get(L, ()) or (who, k) not in fd
+                m[k] += k in ALT_ONLY.get(L, ()) and (who, k) not in fd
+            else:
+                m[k] += (who, k, r[3]) not in fdl
+        for i, (k, name) in enumerate(APIPROP[L].items()):
+            if k in OWN[L]:
+                if k in NICHE[L] and k not in have:
                     want.append((99, -i, g["id"], name))
-            elif n[k] or not n and i < 2:
+                continue
+            if n[k] or not rows and i < 2:
                 want.append((n[k], -i, g["id"], name))
+            if m[k] and k in ALTERNATE[L]:
+                want.append((m[k] * .8, -i, g["id"], name + "_alternate"))
     left = min(left, props_cap)
     picks = collections.defaultdict(list)
     for _, _, i, name in sorted(want, reverse=True)[:max(0, left)]:
@@ -863,11 +916,15 @@ def pull_odds(hist, slate, left, props_only, props_cap):
             got = collections.defaultdict(dict)
             for b in paid("odds", f"/{APISPORT[L]}/events/{eid}/odds", hist, bookmakers="pinnacle,fanduel,prizepicks", markets=",".join(names), oddsFormat="american").get("bookmakers", []):
                 for m in b["markets"]:
-                    for o in m["outcomes"]:
-                        if o.get("point") is not None and o.get("description") and m["key"] in back:
-                            got[b["key"], o["description"], back[m["key"]], float(o["point"])][o["name"]] = o["price"]
-            rows = [["N" if b == "pinnacle" else "F", who, k, line, i, *two_way(p, "Over", "Under")] for (b, who, k, line), p in got.items() if b != "prizepicks" and two_way(p, "Over", "Under")]
-            rows += [["P", who, k, line, i, "O" if "Under" not in p else "U" if "Over" not in p else None] for (b, who, k, line), p in got.items() if b == "prizepicks"]
+                    k, other = back.get(m["key"].replace("_alternate", "")), m["key"].endswith("_alternate")
+                    for o in m["outcomes"] if k else ():
+                        if o.get("point") is not None and o.get("description"):
+                            p = got[b["key"], o["description"], k, float(o["point"])]
+                            p[o["name"]] = o["price"]
+                            p["other"] = p.get("other", True) and other
+            rows = [["N" if b == "pinnacle" else "F", who, k, line, i, p["Over"], p.get("Under")] for (b, who, k, line), p in got.items() if b != "prizepicks" and p.get("Over")]
+            # "A" is one of PrizePicks' other lines: a goblin or a demon, told apart later by where the standard line is
+            rows += [["P", who, k, line, i, "O" if "Under" not in p else "U" if "Over" not in p else None, "A" if p["other"] else "S"] for (b, who, k, line), p in got.items() if b == "prizepicks"]
             store["props"][i] = {"at": stamp(), "sport": L, "rows": rows}
             lines += len(rows)
             time.sleep(.3)
@@ -953,7 +1010,7 @@ group = lambda L, pos: "*" if L == "NBA" else "W" if L == "NHL" and pos in ("LW"
 dot = lambda w, v: sum(a * b for a, b in zip(w, v))
 
 
-def build_players(L, S):
+def build_players(L, S, wanted=()):
     """Everyone who plays regularly, with a season average and a recent-weighted line that starts from the position average."""
     out = []
     for pid, p in S["p"].items():
@@ -967,18 +1024,21 @@ def build_players(L, S):
             need, use = 15, .8
         if p["k"] in "KD":
             need, use = 3, 0 if p["k"] == "K" else 2.5
-        if n < need or s[1] / n < use or pos in ("PH", "PR"):
+        few = n < need or s[1] / n < use
+        if pos in ("PH", "PR") or few and (n < 3 or clean(p["n"]) not in wanted):
             continue
         avg = [x / n for x in s[2:]]
         if L == "MLB" and p["k"] == "S":
             x = (S.get("tot") or {}).get(clean(p["n"]) + "|" + clean(S["teams"].get(p["t"])))
             if x and x[2]:
                 avg[5], avg[8] = x[0] / x[2], x[1] / x[2]
-        out.append(dict(id=pid.lstrip("pkd"), n=p["n"], t=p["t"], p=pos, k=p["k"], c=n, u=round(s[1] / n, 1), a=avg, g=p["g"][::-1]))
+        out.append(dict(id=pid.lstrip("pkd"), n=p["n"], t=p["t"], p=pos, k=p["k"], c=n, u=round(s[1] / n, 1), a=avg, g=p["g"][::-1], **({"few": 1} if few else {})))  # few: listed only because someone prices a prop on them
     by = collections.defaultdict(list)
     for p in out:
-        by[p["p"]].append(p["a"])
+        if "few" not in p:
+            by[p["p"]].append(p["a"])
     mean = {k: [sum(c) / len(v) for c in zip(*v)] for k, v in by.items()}
+    out = [p for p in out if p["p"] in mean]
     hl, k0, _ = SET[L]
     for p in out:
         if L == "MLB":  # season average, because the season's last games say little about the next season's first
@@ -996,6 +1056,125 @@ def build_players(L, S):
             p["l"][j] = round(sum(q * r[4 + j] for q, r in zip(w, p["g"])) / sum(w), 3)
         p["a"] = [round(x, 3) for x in p["a"]]
     return out
+
+
+# The multi-factor projection. Each part is its own estimate of the player's next game, and the weights add up to 1.
+FACTOR = {"base": .45, "def": .25, "env": .15, "split": .15}
+WINDOW = {"season": .4, "l10": .4, "l5": .2}   # what the player baseline is made of
+DAMPEN = .5                                    # how much of the opponent's difference from average is believed
+STEADY = 3
+SCORING = {"NBA": {"pts", "fg3", "fgm", "ast", "ftm"}, "NHL": {"sog", "g", "a", "ppp"}}
+STILL = {"toi", "pptoi", "pm", "fow", "pf"}     # numbers an opponent hardly changes
+PARK = {"h": .5, "dbl": .5, "tpl": .5, "tb": .7, "hr": 1, "r": 1, "rbi": 1, "er": 1}
+within = lambda x, a, b: max(a, min(b, x))
+
+
+def surroundings(L, S, P, al, mean, sp=None):
+    """Team numbers the projection needs, per game: what each team allows, its pace, its defensive rating and its building."""
+    c = COL[L]["S"]
+    at = {n: i for i, n in enumerate(c)}
+    allow = {t: [sum(v[i] for q, v in a.items() if len(v) == len(c) and (q not in ("G", "SP") or L == "NBA")) for i in range(len(c))] for t, a in al.items()}
+    made = {t: [x / S["n"][t] for x in S.get("made", {}).get(t, {}).get("S", [0] * len(c))] for t in al}
+    mid = lambda d: sum(d.values()) / len(d) if d else 0
+    E = {"al": al, "mean": mean, "allow": allow, "lg": [mid({t: v[i] for t, v in allow.items()}) for i in range(len(c))], "pace": {}, "rating": {}, "pen": {}, "park": {}, "score": {}, "sp": {}}
+    by = collections.defaultdict(list)
+    for p in P:
+        if "few" not in p:
+            by[p["p"]].append(p["a"])
+    E["usual"] = {pos: [sum(x) / len(v) for x in zip(*v)] for pos, v in by.items()}  # the average player at each position
+    for t in al:
+        if L == "NBA":
+            poss = lambda v: v[at["fga"]] + .44 * v[at["fta"]] + v[at["tov"]] - v[at["oreb"]]
+            E["pace"][t], E["rating"][t] = (poss(made[t]) + poss(allow[t])) / 2, allow[t][0] / max(1, poss(allow[t]))
+        elif L == "NHL":
+            E["pace"][t], E["pen"][t] = made[t][at["sog"]] + allow[t][at["sog"]], S["pen"].get(t, [0, 0])[0] / S["n"][t]
+        x = S.get("res", {}).get(t)
+        if x and x[2]:
+            E["score"][t] = x[0] / x[2]
+            if L == "MLB" and x[4] >= 20 and x[2] - x[4] >= 20:
+                E["park"][t] = within((x[3] / x[4]) / max(.1, x[5] / (x[2] - x[4])), .8, 1.25)
+    for k in ("pace", "rating", "pen"):  # as a ratio to the league average
+        m = mid(E[k])
+        E[k] = {t: v / m for t, v in E[k].items()} if m else {}
+    if sp and L == "NHL":  # Shot Propz's own by-position tables, as a ratio to the average team
+        for k, T in sp["t"].items():
+            for pos in ("C", "LW", "RW", "D"):
+                v = {t: x[pos][0] for t, x in T.items() if pos in x}
+                m = mid(v)
+                for t in v if m else ():
+                    E["sp"][k, t, pos] = v[t] / m
+    return E
+
+
+def model_projection(L, E, p, g, team, opp, rival=None):
+    """The parts of a player's next game as lines of stats: base, def, env, h2h, side and the weighted total."""
+    c, away, G = COL[L][p["k"]], g["home"] != team, p["g"]
+    n, use = len(c), p["k"] == "S" and L in ("NBA", "NHL")
+    part = lambda rows, j: sum(x[4 + j] for x in rows) / len(rows)
+    ten, five = G[:10], G[:5]
+    w = WINDOW["season"], WINDOW["l10"], WINDOW["l5"]
+    if use:  # what the player does per minute, times the minutes expected
+        m10, m5 = (max(.1, sum(x[3] for x in q)) for q in (ten, five))
+        mins = w[0] * p["u"] + w[1] * m10 / len(ten) + w[2] * m5 / len(five)
+        base = [(w[0] * p["a"][j] / max(.1, p["u"]) + w[1] * sum(x[4 + j] for x in ten) / m10 + w[2] * sum(x[4 + j] for x in five) / m5) * mins for j in range(n)]
+    else:
+        base = [w[0] * p["a"][j] + w[1] * part(ten, j) + w[2] * part(five, j) for j in range(n)]
+    # Goals, blocks and other rare numbers are mostly luck over a few games, so those lean on the average player at the position.
+    # Points, shots and minutes hardly move.
+    usual, played = E["usual"].get(p["p"]), min(p["c"], 25)
+    for j in range(n) if usual else ():
+        k = 15 if p["k"] == "G" else min(15, max(2 if L == "NFL" else 0, STEADY / max(.05, abs(usual[j]))))
+        base[j] = (played * base[j] + k * usual[j]) / (played + k)
+    # Opponent: what it allows to this position, next to what it allows overall
+    al, mean = E["al"].get(opp, {}).get(p["p"]), E["mean"].get(p["p"])
+    against, env = [1.] * n, [1.] * n
+    pace, pen = E["pace"].get(opp, 1), E["pen"].get(opp, 1)
+    o = g.get("odds") or {}
+    if L == "NFL" and o.get("spread") is not None and o.get("total") and E["score"].get(team):
+        implied_pts = o["total"] / 2 - o["spread"] / 2 * (-1 if away else 1)
+        vegas = within(implied_pts / max(8, E["score"][team]), .7, 1.35)
+    else:
+        vegas = 1
+    pp = within(p["a"][c.index("pptoi")] / max(1, p["u"]), 0, .35) if L == "NHL" and p["k"] == "S" else 0
+    for j, k in enumerate(c):
+        if k in STILL:
+            continue
+        v = []
+        if (k, opp, p["p"]) in E["sp"]:
+            v.append(E["sp"][k, opp, p["p"]])
+        elif al and mean and mean[j] > 0:
+            v.append(al[j] / mean[j])
+        if v and k in SCORING.get(L, ()) and p["k"] == "S":
+            if L == "NBA":
+                v.append(E["rating"].get(opp, 1))
+            elif E["lg"][j] > 0:
+                v.append(E["allow"][opp][j] / E["lg"][j] if opp in E["allow"] else 1)
+        if L == "MLB" and p["k"] == "S" and rival and k in ("h", "hr", "bb", "k", "tb", "dbl", "tpl"):
+            # The pitcher they face: his hits, walks and strikeouts per out, against the average starter
+            q, avg = rival["a"], E["mean"].get("SP")
+            i = {"bb": 3, "k": 4}.get(k, 1)
+            if avg and q[0] > 0 and avg[i] > 0:
+                v.append((q[i] / q[0]) / (avg[i] / avg[0]))
+        if v:
+            against[j] = within(1 + DAMPEN * (sum(v) / len(v) - 1), .7, 1.3)
+        if L in ("NBA", "NHL"):
+            env[j] = within(pace, .85, 1.15)
+            if L == "NHL" and p["k"] == "S" and k in SCORING[L]:  # power plays: this opponent's penalties, by how much of the player's ice time is on them
+                env[j] *= 1 + (within(pen, .6, 1.4) - 1) * (1 if k == "ppp" else min(.6, pp * 1.7))
+        elif L == "NFL" and p["k"] == "S":
+            env[j] = 1 + (vegas - 1) * (1 if k in ("ptd", "rtd", "retd") else .4 if k in ("py", "ry", "recy", "lrec", "lrush") else .2 if k in ("rec", "cmp", "att", "tgt", "car") else 0)
+        elif L == "NFL" and p["k"] == "K":
+            env[j] = 1 + (vegas - 1) * .5
+        elif L == "MLB":
+            env[j] = 1 + (E["park"].get(g["home"], 1) - 1) * PARK.get(k, 0)
+    # This opponent, and home or away. Both are pulled toward the baseline, so a few games can't carry them
+    met, side = [x for x in G if x[2] == opp], [x for x in G if bool(x[1]) == away]
+    pull = lambda rows, k: [(sum(x[4 + j] for x in rows) + k * base[j]) / (len(rows) + k) for j in range(n)]
+    h2h, ha = pull(met, 4) if len(met) >= 2 else None, pull(side, 6)
+    split = [(a + b) / 2 for a, b in zip(h2h, ha)] if h2h else ha
+    out = {"base": base, "def": [a * b for a, b in zip(base, against)], "env": [a * b for a, b in zip(base, env)], "split": split}
+    total = [sum(FACTOR[q] * out[q][j] for q in FACTOR) for j in range(n)]
+    return dict(out, h2h=h2h, side=ha, met=len(met), total=total)
 
 
 def matchup(L, line, al, mean):
@@ -1045,33 +1224,39 @@ def log_chance(m, var, line):
     return 1 / (1 + math.exp(-.36 * math.log(c / (1 - c))))
 
 
-def model_chance(L, p, key, phi, m, line):
-    return log_chance(m, spread(L, p, key, phi, m), line)
-
-
 def hit_rate(p, vec, line, side, n):
     """[times this side won, games] over the last n games in the log."""
     x = [dot(vec, g[4:]) for g in p["g"][:n]]
     return [sum(q > line if side == "Over" else q < line for q in x), len(x)]
 
 
-def shift(line0, p0, ratio, line):
-    """Carries a chance from one line to another: finds the average that agrees with it at line0, then reads the new line."""
-    a, b = .01, max(6, line0 * 6)
+def mean_at(line, p, ratio):
+    """The average whose chance of going over this line is p."""
+    a, b = .01, max(6, line * 6)
     for _ in range(50):
         m = (a + b) / 2
-        a, b = (m, b) if chance_over(m, ratio * m, line0) < p0 else (a, m)
-    m = (a + b) / 2
+        a, b = (m, b) if chance_over(m, ratio * m, line) < p else (a, m)
+    return (a + b) / 2
+
+
+def shift(line0, p0, ratio, line):
+    """Carries a chance from one line to another: finds the average that agrees with it at line0, then reads the new line."""
+    m = mean_at(line0, p0, ratio)
     return min(.985, max(.015, chance_over(m, ratio * m, line)))
 
 
 def fair_over(M, line, ratio, skip=None):
     """Fair chance of going over: (chance, where it came from, whether it is a real price for this line).
-    Order: Pinnacle or FanDuel without their margin at this exact line, then Kalshi, then a book's nearest line."""
+    Order: Pinnacle or FanDuel without their margin at this exact line, main or alternate, then Kalshi, then a one-sided
+    FanDuel price at this line, then a book's nearest line."""
     books = [(n, M.get(k)) for n, k in (("Pinnacle", "pin"), ("FanDuel", "fd")) if n != skip and M.get(k)]
     for n, b in books:
         if b[0] == line:
             return b[1], n, True
+    other = [q for q in M.get("alt") or [] if q[0] == line and q[4] != skip]
+    for q in other:
+        if q[3]:
+            return q[1], q[4], True
     s = M.get("k") or []
     lo, hi = [x for x in s if x[0] <= line], [x for x in s if x[0] >= line]
     if lo and hi:
@@ -1080,13 +1265,62 @@ def fair_over(M, line, ratio, skip=None):
             return a[1], "Kalshi", True
         la, lb = (math.log(x / (1 - x)) for x in (a[1], b[1]))
         return 1 / (1 + math.exp(-(la + (lb - la) * (line - a[0]) / (b[0] - a[0])))), "Kalshi", True
+    if other:
+        return other[0][1], other[0][4] + ", one-sided price", False
     for n, b in books:
         if abs(b[0] - line) <= max(1, .12 * line):
             return shift(b[0], b[1], ratio, line), f"{n}, from its {b[0]:g} line", True
     if s:
         x = (lo or hi)[-1 if lo else 0]
         return shift(x[0], x[1], ratio, line), "Kalshi, stretched past its last price", False
+    for n, b in books:  # a goblin or a demon can sit far from the only line a book has
+        return shift(b[0], b[1], ratio, line), f"{n}, stretched from its {b[0]:g} line", False
     return None
+
+
+def anchor(M):
+    """The line our own chance starts from, with its chance of going over: a sportsbook's main line, Kalshi's strike nearest to even,
+    or PrizePicks' standard line, which is set near even."""
+    b = M.get("pin") or M.get("fd")
+    if b:
+        return b[0], b[1]
+    if M.get("k"):
+        return tuple(min(M["k"], key=lambda q: abs(q[1] - .5))[:2])
+    return (M["std"], .5) if M.get("std") is not None else None
+
+
+def model_at(L, p, key, phi, m, line, M):
+    """Our own chance of going over. It starts at the known line and moves 36% of the way to our projection. On 20,344 past NBA lines far
+    from even this came out right (said 24, 33, 75 and 85%, got 24, 33, 76 and 85%), where the raw projection was too sure of itself."""
+    var, a = spread(L, p, key, phi, m), anchor(M)
+    if not a or key == "pm":
+        return log_chance(m, var, line)
+    ratio = var / max(.1, m)
+    m0 = mean_at(*a, ratio)
+    m1 = m0 + .36 * (max(m, .02) - m0)
+    return min(.985, max(.015, chance_over(m1, ratio * m1, line)))
+
+
+def margin_of_error(L, p, key, phi, m):
+    """The standard error behind a projection: the player's game-to-game swing, divided by the square root of the games it is read from."""
+    return math.sqrt(spread(L, p, key, phi, m) / max(1, min(20, len(p["g"]))))
+
+
+def sort_board(rows, near):
+    """PrizePicks lines of one player and prop, split into [standard, goblins, demons]. rows: (line, time, side, tag). Tags come from the feed. Where
+    there are none, the lines are compared: below the standard line is a goblin, above it a demon."""
+    rows = sorted(rows, key=lambda x: x[1], reverse=True)
+    latest = lambda q: [x for x in q if x[1] == q[0][1]] if q else []
+    s, rest = latest([x for x in rows if x[3] == "S"]), latest([x for x in rows if x[3] != "S"])
+    std = min(s, key=lambda x: abs(x[0] - near)) if s else None
+    mid, seen, out = std[0] if std else near, {std[0]} if std else set(), {"G": [], "D": []}
+    for line, at, side, tag in rest + [(x[0], x[1], x[2], "A") for x in s if abs(x[0] - mid) > max(1, .06 * mid)]:
+        if line in seen:
+            continue
+        seen.add(line)
+        tag = tag if tag != "A" else "G" if line < mid else "D"
+        out[tag].append((line, at, side or ("O" if (line < mid) == (tag == "G") else "U")))
+    return std and std[:3], sorted(out["G"]), sorted(out["D"])
 
 
 def no_vig(o, u):
@@ -1327,10 +1561,10 @@ def missing(L, P, inj):
 
 def build(hist, sp, games, inj, props, wins):
     leagues, lines, mkts, extras = {}, [], [], []
-    flags = {"power": [], "flex": [], "value": [], "smash": []}
+    flags = {"power": [], "flex": [], "value": [], "goblin": [], "demon": [], "smash": []}
     odds, snap, t_now = hist["odds"], hist.setdefault("snap", {}), round(NOW.timestamp() / 60)
     young = lambda at: at and (NOW - when(at)).total_seconds() < BOOK_AGE
-    seen = set()
+    seen, missed = set(), {}
     for L in LEAGUE:
         S, cols = hist[L], COL[L]
         teams = {a: S["teams"][a] for a in S["teams"] if S["n"].get(a, 0) >= (3 if L == "NFL" else 8)}
@@ -1340,7 +1574,12 @@ def build(hist, sp, games, inj, props, wins):
             v = [a[pos] for a in al.values() if pos in a]
             if len(v) >= .7 * len(al):
                 mean[pos] = [sum(c) / len(v) for c in zip(*v)]
-        P = [p for p in build_players(L, S) if p["t"] in teams]
+        src = [(odds["parlay"].get(L, {}).get("at"), r) for r in odds["parlay"].get(L, {}).get("rows", [])] + [(x["at"], r) for x in odds["props"].values() if x["sport"] == L for r in x["rows"]]
+        named = {clean(n) for _, r in src for n in str(r[1]).split(" + ")} | {clean(r["player"]) for r in props if r["sport"] == L}
+        squad = collections.defaultdict(set)  # everyone who played this season, so a near match is never the wrong Williams
+        for p in S["p"].values():
+            squad[p["t"]].add(clean(p["n"]))
+        P = [p for p in build_players(L, S, named | {q for t in squad.values() for q in t for n in named - t if alike(n, q)}) if p["t"] in teams]
         # How much each stat swings from game to game, compared with its average
         phi = {}
         for key, (_, kind, w, _, _) in MARKETS[L].items():
@@ -1373,59 +1612,97 @@ def build(hist, sp, games, inj, props, wins):
         for i, p in enumerate(P):
             who[clean(p["n"])].append(i)
 
-        def find(name, teams_on=None):
-            c = [i for i in who.get(clean(name), []) if P[i]["t"] in nxt and (not teams_on or P[i]["t"] in teams_on)]
+        E, ahead = surroundings(L, S, P, al, mean, sp), {g["id"]: (g["home"], g["away"]) for g in games}
+        starter = lambda g, t: g.get(("home" if g["home"] == t else "away") + "Starter")
+        lost = {"names": set(), "props": collections.Counter()}
+
+        @functools.lru_cache(None)
+        def find(name, kind, gid=None):
+            """The player a feed means: the same name on a team in that game, else the only near match there."""
+            n, on = clean(name), [t for t in (ahead.get(gid) or nxt) if t in nxt]
+            fits = lambda i: P[i]["k"] == kind and P[i]["t"] in on
+            c = [i for i in who.get(n, []) if fits(i)]
+            if not c and gid:
+                near = {(t, q) for t in on for q in squad[t] if alike(n, q)}
+                if len(near) == 1:
+                    c = [i for i in who.get(next(iter(near))[1], []) if fits(i)]
             return c[0] if c else None
 
         # Kalshi's price at every strike, by player and stat
         steps = collections.defaultdict(dict)
         for r in props:
             if r["sport"] == L and r["ask"] - r["bid"] <= 10:
-                i = find(r["player"])
-                kind = MARKETS[L][r["stat"]][1]
-                if i is not None and P[i]["k"] != kind:
-                    i = next((q for q in who[clean(r["player"])] if P[q]["k"] == kind), None)
+                here = next((g for g, _ in nxt.values() if same_game(g, r["ev"])), None)
+                i = here and find(r["player"], MARKETS[L][r["stat"]][1], here["id"])
                 g = i is not None and nxt.get(P[i]["t"])
                 if g and same_game(g[0], r["ev"]):
                     steps[i, r["stat"]][r["line"]] = [round((r["bid"] + r["ask"]) / 200, 4), r["bid"], r["ask"]]
         # Sportsbook and PrizePicks lines, by player and stat
-        board, books = {}, collections.defaultdict(dict)
-        src = [(odds["parlay"].get(L, {}).get("at"), r) for r in odds["parlay"].get(L, {}).get("rows", [])] + [(x["at"], r) for x in odds["props"].values() if x["sport"] == L for r in x["rows"]]
+        found, books, ladder = collections.defaultdict(list), collections.defaultdict(dict), collections.defaultdict(dict)
         for at, r in src:  # The Odds API comes second, so its price wins where both have one
             if r[0] == "X":
-                extras.append((L, at, r))
-                continue
-            i = find(r[1])
-            if r[2] == "fs" and i is not None and P[i]["k"] == "K":
+                key = stat_of(L, r[2]) if r[2] and " + " not in r[1] and len(r) > 6 and not r[6] else None  # a prop name learned since that pull
+                if not key:
+                    extras.append((L, at, r))
+                    lost["props"][r[2]] += " + " not in r[1] and "1" not in r[2] and "2" not in r[2]
+                    continue
+                r = ["P", r[1], key, *r[3:6]]
+            i = find(r[1], "K", r[4]) if r[2] == "fs" and L == "NFL" else None
+            if i is not None:
                 r = [*r[:2], "kfs", *r[3:]]
-            kind = MARKETS[L][r[2]][1]
-            if i is not None and P[i]["k"] != kind:
-                i = next((q for q in who[clean(r[1])] if P[q]["k"] == kind and P[q]["t"] in nxt), None)
-            if i is None or nxt[P[i]["t"]][0]["id"] != r[4]:
+            else:
+                i = find(r[1], MARKETS[L][r[2]][1], r[4])
+            if i is None:
+                if r[4] in ahead and r[4] in {g["id"] for g, _ in nxt.values()}:
+                    lost["names"].add(r[1])
+                continue
+            if nxt[P[i]["t"]][0]["id"] != r[4]:
                 continue
             if r[0] == "P":
-                if (i, r[2]) not in board or at > board[i, r[2]][1]:
-                    board[i, r[2]] = (r[3], at, r[5])
+                found[i, r[2]].append((r[3], at, r[5], r[6] if len(r) > 6 else "S"))
             elif young(at):
                 old = books[i, r[2]].get(r[0])
-                p = round(no_vig(r[5], r[6]), 4)
+                p = round(no_vig(r[5], r[6]) if r[6] else implied(r[5]) / ONE_SIDED, 4)
+                before = ladder[i, r[2]].get((r[0], r[3]))
+                if not before or bool(r[6]) >= bool(before[3]):
+                    ladder[i, r[2]][r[0], r[3]] = [r[3], p, r[5], r[6], "Pinnacle" if r[0] == "N" else "FanDuel", at]
+                if not r[6]:
+                    continue
                 if not old or at > old[4] or at == old[4] and abs(p - .5) < abs(old[1] - .5):  # the main line is the one nearest to even
                     books[i, r[2]][r[0]] = [r[3], p, r[5], r[6], at]
-        def projection(i, key):
-            p, opp = P[i], nxt[P[i]["t"]][1]
-            return dot([MARKETS[L][key][2].get(c, 0) for c in cols[p["k"]]], matchup(L, p["l"], al.get(opp, {}).get(p["p"]), mean.get(p["p"])))
+        # Every player with a game ahead: the parts of the projection, each as a line of stats
+        for p in P:
+            if p["t"] in nxt:
+                g, opp = nxt[p["t"]]
+                st = starter(g, opp) if L == "MLB" else None
+                x = model_projection(L, E, p, g, p["t"], opp, next((q for q in P if st and q["k"] == "G" and q["t"] == opp and clean(q["n"]) == clean(st[0])), None))
+                p["x"] = [[round(v, 3) for v in x[k]] if x[k] else 0 for k in ("total", "base", "def", "env", "side", "h2h")]
+                p["met"] = x["met"]
 
+        def projection(i, key):
+            return dot([MARKETS[L][key][2].get(c, 0) for c in cols[P[i]["k"]]], P[i]["x"][0])
+
+        board = {}
+        for (i, key), rows in found.items():
+            b, k = books[i, key].get("N") or books[i, key].get("F"), steps.get((i, key))
+            board[i, key] = sort_board(rows, b[0] if b else min(k, key=lambda q: abs(k[q][0] - .5)) if k else projection(i, key))
         # A safety check on props rated from game logs. PrizePicks sets its lines near even, so if our chances for a prop lean
         # one way across the whole board, the stat is not counted the way we think. Those lines are shown but not flagged.
         fits = {}
         for key in OWN[L]:
-            c = sorted(model_chance(L, P[i], key, phi[key], projection(i, key), x[0]) for (i, k), x in board.items() if k == key)
+            c = sorted(log_chance(m, spread(L, P[i], key, phi[key], m), x[0][0]) for (i, k), x in board.items() if k == key and x[0] for m in [projection(i, key)])
             fits[key] = .47 <= c[len(c) // 2] <= .53 if len(c) >= 4 else True
-        for i, key in sorted(set(steps) | set(board) | set(books)):
+        for i, key in sorted(set(steps) | set(board) | set(books) | set(ladder)):
             p = P[i]
             g, opp = nxt[p["t"]]
             M = {"sport": L, "p": i, "stat": key, "game": g["id"], "k": [[a, *b] for a, b in sorted(steps.get((i, key), {}).items())], "pin": books[i, key].get("N"), "fd": books[i, key].get("F")}
-            pp = board.get((i, key))
+            pp, low, high = board.get((i, key)) or (None, [], [])
+            if pp:
+                M["std"] = pp[0]
+            main_lines = {(n, b[0]) for n, b in (("Pinnacle", M["pin"]), ("FanDuel", M["fd"])) if b}
+            alt = sorted((q[:5] for q in ladder[i, key].values() if (q[4], q[0]) not in main_lines), key=lambda q: (q[0], q[4] != "Pinnacle"))
+            if alt:
+                M["alt"] = alt
             for name, b in (("Pinnacle", M["pin"]), ("FanDuel", M["fd"])):  # Kalshi against the sportsbook at the sportsbook's line
                 k = b and fair_over({"k": M["k"]}, b[0], phi[key])
                 if k and k[2]:
@@ -1452,18 +1729,21 @@ def build(hist, sp, games, inj, props, wins):
             give = {t: dot(vec, a[p["p"]]) for t, a in al.items() if p["p"] in a}
             rank = 1 + sum(v > give[opp] + 1e-9 for v in give.values()) if opp in give else None  # 1st gives up the most
             gone = (inj[L].get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve")
-            rows = [("PrizePicks", pp[0], pp[1])] if pp else []
-            only = pp and pp[2]  # some PrizePicks lines can only be played one way
+            se = margin_of_error(L, p, key, phi[key], m)
+            # Some PrizePicks lines can only be played one way. Goblins and demons nearly always are
+            rows = [("PrizePicks", *pp, "S")] if pp else []
             if M["fd"]:
-                rows.append(("FanDuel", M["fd"][0], M["fd"][4]))
-            if not rows:
-                rows = [("Kalshi", now_line[0], None)]
-            for app, line, at in rows:
+                rows.append(("FanDuel", M["fd"][0], M["fd"][4], None, None))
+            if not rows and now_line[0] is not None and M["k"]:
+                rows = [("Kalshi", now_line[0], None, None, None)]
+            rows += [("PrizePicks", *x, k) for k, q in (("G", low), ("D", high)) for x in q]
+            for app, line, at, only, tag in rows:
                 got = fair_over(M, line, phi[key], skip=app)
                 if not got and app == "FanDuel":
                     continue  # nothing independent to compare its price with
-                f, basis, sure = got or (model_chance(L, p, key, phi[key], m, line), "recent games only", False)
-                side, c = ("Over", f) if f >= .5 else ("Under", 1 - f)
+                mine = model_at(L, p, key, phi[key], m, line, M)
+                f, basis, sure = got or (mine, "our projection", False)
+                side, c = ("Over", f) if (only == "O" if tag in ("G", "D") else f >= .5) else ("Under", 1 - f)
                 row = dict(m=len(mkts) - 1, line=line, src=app, at=at, basis=basis, sure=sure, flag=None)
                 if app == "FanDuel":  # the side with the better value at FanDuel's price
                     ev = [f / implied(M["fd"][2]) - 1, (1 - f) / implied(M["fd"][3]) - 1]
@@ -1472,6 +1752,14 @@ def build(hist, sp, games, inj, props, wins):
                     row.update(price=M["fd"][2 + q], ev=round(ev[q], 4))
                     if ev[q] >= .01 and sure and not gone:
                         row["flag"] = "value"
+                elif tag in ("G", "D"):
+                    # These pay less (goblin) or more (demon) than a standard pick, so the usual break-evens do not apply. pay is the share of
+                    # a standard pick's payout at which this line does as well as a 54.34% standard pick
+                    row.update(kind=tag, pay=round(FLEX / c, 2))
+                    if not got:
+                        row["own"] = "logs"
+                    elif (sure or "one-sided" in basis) and not gone and c >= (.65 if tag == "G" else .42):
+                        row["flag"] = "goblin" if tag == "G" else "demon"
                 elif app == "PrizePicks" and c > .75:
                     row["odd"] = True  # standard lines are never this lopsided, so it is most likely a goblin, a demon or an old line
                 elif sure and not gone and not (app == "Kalshi" and c > .65) and not (app == "PrizePicks" and only and only != side[0]):
@@ -1481,16 +1769,16 @@ def build(hist, sp, games, inj, props, wins):
                     row["own"] = "logs" if fits[key] else "check"
                     if fits[key] and not gone and not (only and only != side[0]):
                         row["flag"] = "power" if c >= POWER else "flex" if c >= FLEX else None
-                row.update(side=side, chance=round(c, 4), odds=odds_of(c), proj=round(m, 1), rank=rank, of=len(give), l10=hit_rate(p, vec, line, side, 10), all=hit_rate(p, vec, line, side, 99))
+                row.update(side=side, chance=round(c, 4), odds=odds_of(c), proj=round(m, 1), se=round(se, 2), mine=round(mine if side == "Over" else 1 - mine, 4), rank=rank, of=len(give), l10=hit_rate(p, vec, line, side, 10), all=hit_rate(p, vec, line, side, 99))
                 lines.append(row)
                 if row["flag"]:
-                    flags[row["flag"]].append(dict(sport=L, pick=f"{p['n']} {side} {line:g} {MARKETS[L][key][0]}", chance=round(c, 4), ev=row.get("ev"), rank=rank, line_from=app if app != "Kalshi" else "Kalshi, check PrizePicks has it", chance_from="game logs" if row.get("own") else basis, game=g["id"]))
+                    flags[row["flag"]].append(dict(sport=L, pick=f"{p['n']} {side} {line:g} {MARKETS[L][key][0]}", pay=row.get("pay"), chance=round(c, 4), ev=row.get("ev"), rank=rank, line_from=app if app != "Kalshi" else "Kalshi, check PrizePicks has it", chance_from="game logs" if row.get("own") else basis, game=g["id"]))
         # Two players added together, rated from both game logs. Anything else PrizePicks offers is listed without a rating.
         for x in [x for x in extras if x[0] == L and len(x) == 3]:
             _, at, (_, name, label, line, gid, only, key) = x
             extras.remove(x)
             e = dict(sport=L, who=name, label=label, line=line, game=gid, at=at, only=only)
-            two = [next((q for q in who.get(clean(n), []) if P[q]["k"] == MARKETS[L][key][1] and P[q]["t"] in nxt), None) for n in name.split(" + ")] if key else []
+            two = [find(n, MARKETS[L][key][1], gid) for n in name.split(" + ")] if key else []
             if len(two) == 2 and None not in two and not any((inj[L].get(clean(P[i]["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve") for i in two):
                 ms = [projection(i, key) for i in two]
                 f = log_chance(sum(ms), sum(spread(L, P[i], key, phi[key], m) for i, m in zip(two, ms)), line)
@@ -1500,6 +1788,7 @@ def build(hist, sp, games, inj, props, wins):
                 if flag:
                     flags[flag].append(dict(sport=L, pick=f"{name} {side} {line:g} {MARKETS[L][key][0]}", chance=round(c, 4), ev=None, rank=None, line_from="PrizePicks", chance_from="game logs", game=gid))
             extras.append((L, at, None, e))
+        missed[L] = {"names": sorted(lost["names"])[:40], "props": [k for k, v in lost["props"].most_common(30) if v]}
         # Fantasy: a safe starter facing one of the ten or so teams that give up the most to the position
         level = {}
         pts = {i: dot(FANTASY[L][p["k"]], p["a"]) for i, p in enumerate(P)}
@@ -1560,9 +1849,11 @@ def build(hist, sp, games, inj, props, wins):
     flags["power"].sort(key=lambda r: -r["chance"])
     flags["flex"].sort(key=lambda r: -r["chance"])
     flags["value"].sort(key=lambda r: -r["ev"])
+    for k in ("goblin", "demon"):
+        flags[k].sort(key=lambda r: -r["chance"])
     flags["smash"].sort(key=lambda r: -r["points"])
     markets = {L: {k: dict(label=m[0], kind=m[1], own=k in OWN[L], v=[m[2].get(c, 0) for c in COL[L][m[1]]], names=m[3]) for k, m in M.items()} for L, M in MARKETS.items()}
-    return dict(v=3, splits_at=hist.get("splits", {}).get("at"), days=days, markets=markets, leagues=leagues, games=games, inj=inj, mkts=mkts, lines=lines, extras=[x[3] for x in extras], flags=flags, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
+    return dict(v=4, missed=missed, splits_at=hist.get("splits", {}).get("at"), days=days, markets=markets, leagues=leagues, games=games, inj=inj, mkts=mkts, lines=lines, extras=[x[3] for x in extras], flags=flags, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
 
 
 if __name__ == "__main__":
