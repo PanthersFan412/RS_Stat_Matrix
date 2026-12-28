@@ -32,6 +32,10 @@ jobs:
  
       - name: Fetch new data
         run: python3 update_data.py
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          PARLAY_API_KEY: ${{ secrets.PARLAY_API_KEY }}
+          FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' }}   # "Run workflow" reads the odds at once
  
       - name: Save the data to the repository
         run: |
