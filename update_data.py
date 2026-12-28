@@ -1,25 +1,28 @@
-"""Keyless data updater for the Sports Betting | Fantasy Sports dashboard.
+"""Data updater for the Sports Betting | Fantasy Sports dashboard.
 
 Run:  python update_data.py
-Needs only Python 3.11 or newer. No pip installs, no API keys, no paid credits.
+Needs only Python 3.11 or newer. No pip installs.
+
+Free feeds, read on every run: ESPN, NHL, MLB, Kalshi, Shot Propz.
+Paid-by-credit feeds, read only when it is worth it (see "Credit protection" below):
+  ODDS_API_KEY     The Odds API: Pinnacle and FanDuel game lines and player props
+  PARLAY_API_KEY   ParlayAPI: PrizePicks and FanDuel player props, and 24-hour game line movement
+  FORCE_REFRESH    "true" reads both at once, whatever the time or budget
+The keys come from the environment (GitHub Secrets) and are never written to a file or printed.
 
 It writes two files next to itself:
   data.json     everything the website reads, with a last_updated UTC time
-  history.json  a cache of finished games, so each game's box score is downloaded only once
+  history.json  a cache: finished games, the last odds, credit use, and the last day of prices for the movement arrows
 
-The first run downloads the whole season and takes a few minutes. Later runs take about a minute.
-Every feed is wrapped in try/except: if one is down or blocked, the others still update, the run still
-ends cleanly, and the website shows which feed failed.
+Every feed is wrapped in try/except: if one is down, the others still update and the website shows which one failed.
 """
-import json, os, re, time, math, html, unicodedata, collections, urllib.request, urllib.error
+import json, os, re, time, math, html, unicodedata, collections, urllib.request, urllib.error, urllib.parse
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NOW = dt.datetime.now(dt.timezone.utc)
 AGENT = {"User-Agent": "sports-dashboard/1.0", "Accept": "application/json, text/html"}
-# PrizePicks gets ordinary browser headers. If it still answers with a CAPTCHA, the script stops asking.
-BROWSER = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Accept": "application/json"}
 ESPN = ["https://site.api.espn.com/apis/site/v2/sports/", "https://site.web.api.espn.com/apis/site/v2/sports/"]
 LEAGUE = {"NFL": "football/nfl", "NBA": "basketball/nba", "NHL": "hockey/nhl", "MLB": "baseball/mlb"}
 SEASON = {"NFL": ((9, 1), (1, 15)), "NBA": ((10, 15), (4, 20)), "NHL": ((9, 28), (4, 25)), "MLB": ((3, 20), (10, 5))}  # regular season window
@@ -88,12 +91,32 @@ MARKETS = {
 GAME_SERIES = {"NFL": "KXNFLGAME", "NBA": "KXNBAGAME", "NHL": "KXNHLGAME", "MLB": "KXMLBGAME"}
 # Kalshi's team codes where they differ from ESPN's
 KTEAM = {"NFL": {"JAX": "JAC", "WSH": "WAS"}, "NBA": {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}, "NHL": {}, "MLB": {"ARI": "AZ", "CHW": "CWS"}}
-PP_LEAGUE = {"NBA": 7, "NFL": 9, "NHL": 8, "MLB": 2}
+
+# ---- Credit protection ----
+PEAK = lambda h: h >= 20 or h < 2   # UTC hours when the paid feeds may run by themselves: 3 PM to 9 PM US Eastern (winter time)
+PEAK_HOURS = 6
+RESERVE = {"odds": 15, "parlay": 20}   # credits never spent by the schedule, so a manual refresh still works at the end of the month
+MANUAL_PROPS = 20                      # most prop credits one manual refresh may take from The Odds API, on top of 3 for each sport's game lines
+BOOK_AGE = 4 * 3600                    # a sportsbook price older than this is no longer used to judge a line
+KEYS = {"odds": os.environ.get("ODDS_API_KEY", "").strip(), "parlay": os.environ.get("PARLAY_API_KEY", "").strip()}
+FORCE = os.environ.get("FORCE_REFRESH", "").strip().lower() == "true"
+APISPORT = {"NFL": "americanfootball_nfl", "NBA": "basketball_nba", "NHL": "icehockey_nhl", "MLB": "baseball_mlb"}
+# What both services call each prop, most useful first. The Odds API charges one credit for each prop of each game.
+APIPROP = {
+    "NBA": {"pts": "player_points", "reb": "player_rebounds", "ast": "player_assists", "pra": "player_points_rebounds_assists", "fg3": "player_threes", "pr": "player_points_rebounds",
+            "pa": "player_points_assists", "ra": "player_rebounds_assists", "stl": "player_steals", "blk": "player_blocks", "stk": "player_blocks_steals", "tov": "player_turnovers"},
+    "NHL": {"sog": "player_shots_on_goal", "pts": "player_points", "a": "player_assists", "g": "player_goals", "sv": "player_total_saves", "blk": "player_blocked_shots", "ppp": "player_power_play_points", "hit": "player_hits"},
+    "NFL": {"recy": "player_reception_yds", "ry": "player_rush_yds", "py": "player_pass_yds", "rec": "player_receptions", "cmp": "player_pass_completions", "att": "player_pass_attempts",
+            "car": "player_rush_attempts", "ptd": "player_pass_tds", "int": "player_pass_interceptions", "rry": "player_rush_reception_yds"},
+    "MLB": {"k": "pitcher_strikeouts", "h": "batter_hits", "tb": "batter_total_bases", "hrr": "batter_hits_runs_rbis", "outs": "pitcher_outs", "er": "pitcher_earned_runs", "hr": "batter_home_runs", "r": "batter_runs_scored", "rbi": "batter_rbis"},
+}
 
 status = {}  # feed: {ok, note, at}
 
 
 def note(feed, ok, text):
+    for k in KEYS.values():  # an error message must never carry a key
+        text = text.replace(k, "***") if k else text
     status[feed] = {"ok": bool(ok), "note": text, "at": stamp()}
     print(("ok    " if ok else "FAILED"), feed + ":", text, flush=True)
 
@@ -514,28 +537,268 @@ def kalshi(games):
     return props, wins, {(L, key): series for L, key, series, _ in todo}, asked
 
 
-def prizepicks(active):
-    """PrizePicks' public board. It often answers cloud servers with a CAPTCHA. That is their choice, so this asks once and moves on."""
-    rows = []
-    for L in active:
-        j = get(f"https://api.prizepicks.com/projections?league_id={PP_LEAGUE[L]}&per_page=250&single_stat=true", headers=BROWSER, tries=1)
-        who = {x["id"]: x["attributes"] for x in j.get("included", []) if x["type"] == "new_player"}
-        names = {n: k for k, m in MARKETS[L].items() for n in m[3]}
-        for x in j.get("data", []):
-            a = x["attributes"]
-            p = who.get((((x.get("relationships") or {}).get("new_player") or {}).get("data") or {}).get("id"))
-            key = names.get(re.sub(r"\s*\+\s*", "+", str(a.get("stat_type", "")).lower()))
-            if p and key and a.get("line_score") is not None and a.get("status", "pre_game") == "pre_game":
-                rows.append(dict(sport=L, player=p.get("display_name") or p.get("name"), stat=key, line=float(a["line_score"]), kind=a.get("odds_type") or "standard", start=a.get("start_time")))
-        time.sleep(1.5)
-    return rows
+# ---------------------------------------------------------------- the two paid feeds
+class ApiError(Exception):
+    pass
+
+
+def paid(api, path, hist, **q):
+    """One call to a paid feed. Notes the credits it says are left, and never lets the key into an error."""
+    url, head = f"https://api.the-odds-api.com/v4/sports{path}", dict(AGENT)
+    if api == "odds":
+        q["apiKey"] = KEYS[api]
+    else:
+        url, head["X-API-Key"] = f"https://parlay-api.com/v1/sports{path}", KEYS[api]
+    head_in = {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url + ("?" + urllib.parse.urlencode(q) if q else ""), headers=head), timeout=40) as r:
+            head_in, body = r.headers, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        head_in = e.headers or {}
+        why = {401: "the key was refused, check the GitHub Secret", 402: "out of credits", 403: "out of credits, or the key was refused", 422: "it did not accept the request", 429: "too many requests"}.get(e.code, f"error {e.code}")
+        raise ApiError(why) from None
+    except (OSError, ValueError) as e:
+        raise ApiError(type(e).__name__) from None
+    finally:
+        try:
+            left, C = head_in.get("x-requests-remaining"), hist["credits"][api]
+            if left is not None:
+                left = int(float(left))
+                if C.get("left") is not None and left < C["left"]:
+                    C["spent"] = C.get("spent", 0) + C["left"] - left
+                C.update(left=left, at=stamp())
+        except ValueError:
+            pass
+    return body
+
+
+def budget(api, hist):
+    """Today's share of what is left this month. Both allowances are treated as starting again on the 1st."""
+    day = (NOW - dt.timedelta(hours=10)).date()  # a night's slate counts as one day
+    C = hist["credits"][api]
+    paid(api, "", hist)  # the list of sports is free, and its answer says how many credits are left
+    if C.get("day") != day.isoformat() and C.get("left") is not None:
+        nxt = (NOW.date().replace(day=1) + dt.timedelta(32)).replace(day=1)
+        C.update(day=day.isoformat(), spent=0, allow=max(0, C["left"] - RESERVE[api]) // max(1, (nxt - NOW.date()).days))
+    return max(0, min(C.get("allow", 0) - C.get("spent", 0), (C.get("left") or 0) - RESERVE[api]))
+
+
+def team_key(n):
+    n = unicodedata.normalize("NFKD", n or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"^la ", "los angeles ", re.sub(r"[^a-z0-9 ]", "", n)).strip()
+
+
+def find_game(games, L, home, away, start=None):
+    h, a = team_key(home), team_key(away)
+    for g in games:
+        if g["sport"] == L and (not start or abs((when(g["start"]) - when(start)).total_seconds()) < 21600):
+            H, A = team_key(g["homeName"]), team_key(g["awayName"])
+            if (H == h or H.split()[-1] == h.split()[-1]) and (A == a or A.split()[-1] == a.split()[-1]) if h and a else False:
+                return g
+    return None
+
+
+def tonight(games):
+    """Games that have not started on the current US slate. A sport with none costs nothing."""
+    end = (NOW - dt.timedelta(hours=10)).replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(hours=34)
+    return [g for g in games if g["state"] == "pre" and NOW < when(g["start"]) < end]
+
+
+def two_way(rows, over, under):
+    o, u = rows.get(over), rows.get(under)
+    return [o, u] if o and u else None
+
+
+def pull_parlay(hist, slate, left):
+    """PrizePicks and FanDuel props (3 credits a sport) and the biggest game line moves of the last 24 hours (2 credits)."""
+    store, sports = hist["odds"]["parlay"], [L for L in LEAGUE if any(g["sport"] == L for g in slate)]
+    alias = {L: {n.replace(" ", "_"): k for k, m in MARKETS[L].items() for n in m[3]} | {v: k for k, v in APIPROP[L].items()} for L in LEAGUE}
+    done, trouble = [], []
+    for L in sports:
+        if left < 5:
+            trouble.append(f"{L} skipped to save credits")
+            continue
+        left -= 5
+        try:
+            rows = paid("parlay", f"/{APISPORT[L]}/props", hist, bookmakers="prizepicks,fanduel", oddsFormat="american", limit=10000)
+            rows = rows if isinstance(rows, list) else rows.get("data") or rows.get("props") or []
+            out = []
+            for x in rows:
+                key = alias[L].get(x.get("market_key") or "")
+                if not key or x.get("line") is None or not x.get("player") or x.get("period") not in (None, "FULL", "UNKNOWN", "full"):
+                    continue
+                g = find_game(slate, L, x.get("home_team"), x.get("away_team"), x.get("commence_time"))
+                book = x.get("bookmaker")
+                if not g or book == "prizepicks" and str(x.get("odds_type") or "standard").lower() != "standard":
+                    continue  # goblins and demons pay differently, so the break-evens do not fit them
+                o, u = x.get("over_price"), x.get("under_price")
+                if book == "prizepicks":
+                    only = {"over": "O", "more": "O", "under": "U", "less": "U"}
+                    sides = {only.get(str(q).lower()) for q in x.get("allowed_sides") or []} - {None}
+                    out.append(["P", x["player"], key, float(x["line"]), g["id"], sides.pop() if len(sides) == 1 else None])
+                elif book == "fanduel" and o and u:
+                    out.append(["F", x["player"], key, float(x["line"]), g["id"], o, u])
+            store.setdefault(L, {}).update(at=stamp(), rows=out)
+            done.append(f"{L} {sum(r[0] == 'P' for r in out)} PrizePicks lines")
+        except (ApiError, KeyError, TypeError, ValueError, AttributeError) as e:
+            trouble.append(f"{L} props: {e}")
+            if "refused" in str(e) or "credits" in str(e):
+                break
+        try:
+            j = paid("parlay", f"/{APISPORT[L]}/line-movement", hist, since="24h", market="h2h,spreads,totals")
+            moves = []
+            for m in j.get("movements") or []:
+                g = find_game(slate, L, m.get("home_team"), m.get("away_team"), m.get("commence_time"))
+                if g:
+                    home = team_key(m.get("team") or m["home_team"]) == team_key(m["home_team"])
+                    moves.append(dict(game=g["id"], market=m["market"], home=home, a=m.get("from"), b=m.get("to"), pa=m.get("from_probability_pct"), pb=m.get("to_probability_pct"), books=m.get("books"), moved=m.get("books_moved")))
+            store.setdefault(L, {}).update(moved_at=stamp(), moves=moves)
+            done.append(f"{len(moves)} line moves")
+        except (ApiError, KeyError, TypeError, ValueError, AttributeError) as e:
+            trouble.append(f"{L} line movement: {e}")
+    return done, trouble
+
+
+def pull_odds(hist, slate, left, props_only, props_cap):
+    """Pinnacle and FanDuel. Game lines cost 3 credits a sport. Props cost 1 for each prop of each game, so they go
+    where they can settle the most PrizePicks lines, in games that start within the next three hours."""
+    store, done, trouble = hist["odds"], [], []
+    sports = [L for L in LEAGUE if any(g["sport"] == L for g in slate)]
+    prices = lambda b, L: {m["key"]: m["outcomes"] for m in b.get("markets", [])}
+    if not props_only:
+        for L in sports:
+            if left < 3:
+                trouble.append(f"{L} game lines skipped to save credits")
+                continue
+            try:
+                got = {}
+                for e in paid("odds", f"/{APISPORT[L]}/odds", hist, bookmakers="pinnacle,fanduel", markets="h2h,spreads,totals", oddsFormat="american"):
+                    g = find_game(slate, L, e["home_team"], e["away_team"], e["commence_time"])
+                    for b in e.get("bookmakers", []) if g else []:
+                        m, row = prices(b, L), {}
+                        side = lambda k, f: {("home" if o["name"] == e["home_team"] else "away" if o["name"] == e["away_team"] else o["name"].lower()): o.get(f) for o in m.get(k, [])}
+                        p = side("h2h", "price")
+                        row["ml"] = [p.get("home"), p.get("away")]
+                        row["spread"], p = side("spreads", "point").get("home"), side("spreads", "price")
+                        row["spreadOdds"] = [p.get("home"), p.get("away")]
+                        row["total"], p = side("totals", "point").get("over"), side("totals", "price")
+                        row["totalOdds"] = [p.get("over"), p.get("under")]
+                        got.setdefault(g["id"], {})[b["key"]] = row
+                left -= 3
+                store["main"][L] = {"at": stamp(), "games": got}
+                done.append(f"{L} game lines")
+            except (ApiError, KeyError, TypeError, ValueError) as e:
+                trouble.append(f"{L} game lines: {e}")
+                if "refused" in str(e) or "credits" in str(e):
+                    return done, trouble
+    # Which game and prop to ask about next
+    soon = [g for g in slate if (when(g["start"]) - NOW).total_seconds() < 10800]
+    if FORCE:
+        soon = slate
+    fresh = lambda g: g["id"] in store["props"] and not FORCE and (NOW - when(store["props"][g["id"]]["at"])).total_seconds() < 12 * 3600
+    want = []
+    for g in soon:
+        if fresh(g):
+            continue
+        n = collections.Counter(r[2] for r in store["parlay"].get(g["sport"], {}).get("rows", []) if r[0] == "P" and r[4] == g["id"])
+        for i, (k, name) in enumerate(APIPROP[g["sport"]].items()):
+            if n[k] or not n and i < 2:
+                want.append((n[k], -i, g["id"], name))
+    left = min(left, props_cap)
+    picks = collections.defaultdict(list)
+    for _, _, i, name in sorted(want, reverse=True)[:max(0, left)]:
+        picks[i].append(name)
+    ids, lines = {}, 0
+    for L in {g["sport"] for g in soon if g["id"] in picks}:
+        try:  # the list of games is free
+            for e in paid("odds", f"/{APISPORT[L]}/events", hist):
+                g = find_game(slate, L, e["home_team"], e["away_team"], e["commence_time"])
+                if g:
+                    ids[g["id"]] = (L, e["id"])
+        except (ApiError, KeyError, TypeError) as e:
+            trouble.append(f"{L} games: {e}")
+    for i, names in picks.items():
+        if i not in ids:
+            continue
+        L, eid = ids[i]
+        try:
+            back = {v: k for k, v in APIPROP[L].items()}
+            got = collections.defaultdict(dict)
+            for b in paid("odds", f"/{APISPORT[L]}/events/{eid}/odds", hist, bookmakers="pinnacle,fanduel", markets=",".join(names), oddsFormat="american").get("bookmakers", []):
+                for m in b["markets"]:
+                    for o in m["outcomes"]:
+                        if o.get("point") is not None and o.get("description") and m["key"] in back:
+                            got[b["key"], o["description"], back[m["key"]], float(o["point"])][o["name"]] = o["price"]
+            rows = [["N" if b == "pinnacle" else "F", who, k, line, i, *two_way(p, "Over", "Under")] for (b, who, k, line), p in got.items() if two_way(p, "Over", "Under")]
+            store["props"][i] = {"at": stamp(), "sport": L, "rows": rows}
+            lines += len(rows)
+            time.sleep(.3)
+        except (ApiError, KeyError, TypeError, ValueError) as e:
+            trouble.append(f"{L} props: {e}")
+            if "refused" in str(e) or "credits" in str(e):
+                break
+    if picks:
+        done.append(f"{lines} Pinnacle and FanDuel prop prices from {len(picks)} games")
+    return done, trouble
+
+
+def paid_feeds(hist, games):
+    """Decides whether this run may spend credits, then reads what fits."""
+    hist.setdefault("credits", {})
+    hist.setdefault("odds", {"parlay": {}, "main": {}, "props": {}})
+    for a in KEYS:
+        hist["credits"].setdefault(a, {})
+    known = {g["id"] for g in games}
+    hist["odds"]["props"] = {i: x for i, x in hist["odds"]["props"].items() if i in known}
+    slate, peak = tonight(games), PEAK(NOW.hour)
+    start = NOW.replace(hour=20, minute=0, second=0, microsecond=0) - dt.timedelta(days=NOW.hour < 20)
+    label = {"odds": "The Odds API", "parlay": "ParlayAPI"}
+    for api in ("parlay", "odds"):  # PrizePicks first: its lines decide which Pinnacle prices are worth buying
+        C, name = hist["credits"][api], label[api]
+        if not KEYS[api]:
+            note(name, False, f"no key. Add the {api.upper()}_API_KEY secret on GitHub")
+            continue
+        left = lambda: "" if C.get("left") is None else f" {C['left']} credits left."
+        if not FORCE and not peak:
+            note(name, True, f"resting until 20:00 UTC, showing the last prices.{left()}")
+            continue
+        if not slate:
+            note(name, True, f"no games to price on this slate, nothing spent.{left()}")
+            continue
+        try:
+            room = budget(api, hist)
+            if FORCE:
+                room = C.get("left") or 0
+            sports = len({g["sport"] for g in slate})
+            if api == "parlay":
+                each = 5 * sports
+                times = max(1, (C.get("allow", 0)) // each)  # how many full pulls today's share pays for, spread over the peak hours
+                gap = max(900, PEAK_HOURS * 3600 / times)
+                due = FORCE or not C.get("pull") or (NOW - when(C["pull"])).total_seconds() > gap - 300 or when(C["pull"]) < start
+                if not due or room < 5:
+                    note(name, True, f"saving credits, next pull {'later tonight' if room >= 5 else 'on the next slate'}.{left()}")
+                    continue
+                done, bad = pull_parlay(hist, slate, room)
+                C["pull"] = stamp()
+            else:
+                had = C.get("main_day") == C.get("day") and not FORCE
+                # While some games are hours away, keep their share of today's credits for them
+                soon = sum((when(g["start"]) - NOW).total_seconds() < 10800 for g in slate)
+                after = room - (0 if had else 3 * sports)
+                cap = MANUAL_PROPS if FORCE else math.ceil(max(0, after) * soon / len(slate))
+                done, bad = pull_odds(hist, slate, room, had, cap)
+                if not bad or done:
+                    C["main_day"] = C.get("day")
+            note(name, not bad, "; ".join(done + bad or ["nothing new to buy, saving credits"]) + f".{left()}")
+        except Exception as e:
+            note(name, False, f"{e if isinstance(e, ApiError) else type(e).__name__}. Showing the last prices.{left()}")
 
 
 # ---------------------------------------------------------------- projections and matching
 # hl: games until a game counts half. k: games of the position average mixed in. s: how much of the opponent's record to believe.
 # Settings were fitted on past games of the 2026-27 season. NFL matchups did not improve projections, so s is 0 there.
 SET = {"NFL": (8, 2, 0), "NBA": (10, 2, .25), "NHL": (45, 4, .5), "MLB": (60, 4, .5)}
-MIN = {"NFL": (3, 3.5), "NBA": (6, 15), "NHL": (5, 12.5), "MLB": (40, 3)}  # games and average usage for a player to be listed
+MIN = {"NFL": (3, 1.5), "NBA": (5, 10), "NHL": (5, 12.5), "MLB": (40, 3)}  # games and average usage for a player to be listed
 # Default fantasy points per stat: PPR, ESPN points (NBA, MLB) and Yahoo points (NHL). The website can switch formats.
 FANTASY = {
     "NFL": {"S": [.04, 4, -2, .1, 6, 1, .1, 6, -2, 0, 0, 0, 0]}, "NBA": {"S": [1, 1, 2, -1, 1, -1, 1, 2, 4, 4, -2]},
@@ -627,18 +890,42 @@ def model_chance(L, p, key, phi, m, line):
     return 1 / (1 + math.exp(-.36 * math.log(c / (1 - c))))
 
 
-def ladder_at(steps, line):
-    """Kalshi's chance at a line, read between its two nearest strikes. steps: [[strike, chance], ...], lowest strike first."""
-    lo = [s for s in steps if s[0] <= line]
-    hi = [s for s in steps if s[0] >= line]
-    if lo and lo[-1][0] == line:
-        return lo[-1][1], True
-    if not lo or not hi:
-        return None, False
-    a, b = lo[-1], hi[0]
-    la, lb = (math.log(x / (1 - x)) for x in (a[1], b[1]))
-    z = la + (lb - la) * (line - a[0]) / (b[0] - a[0])
-    return 1 / (1 + math.exp(-z)), False
+def shift(line0, p0, ratio, line):
+    """Carries a chance from one line to another: finds the average that agrees with it at line0, then reads the new line."""
+    a, b = .01, max(6, line0 * 6)
+    for _ in range(50):
+        m = (a + b) / 2
+        a, b = (m, b) if chance_over(m, ratio * m, line0) < p0 else (a, m)
+    m = (a + b) / 2
+    return min(.985, max(.015, chance_over(m, ratio * m, line)))
+
+
+def fair_over(M, line, ratio, skip=None):
+    """Fair chance of going over: (chance, where it came from, whether it is a real price for this line).
+    Order: Pinnacle or FanDuel without their margin at this exact line, then Kalshi, then a book's nearest line."""
+    books = [(n, M.get(k)) for n, k in (("Pinnacle", "pin"), ("FanDuel", "fd")) if n != skip and M.get(k)]
+    for n, b in books:
+        if b[0] == line:
+            return b[1], n, True
+    s = M.get("k") or []
+    lo, hi = [x for x in s if x[0] <= line], [x for x in s if x[0] >= line]
+    if lo and hi:
+        a, b = lo[-1], hi[0]
+        if a[0] == line:
+            return a[1], "Kalshi", True
+        la, lb = (math.log(x / (1 - x)) for x in (a[1], b[1]))
+        return 1 / (1 + math.exp(-(la + (lb - la) * (line - a[0]) / (b[0] - a[0])))), "Kalshi", True
+    for n, b in books:
+        if abs(b[0] - line) <= max(1, .12 * line):
+            return shift(b[0], b[1], ratio, line), f"{n}, from its {b[0]:g} line", True
+    if s:
+        x = (lo or hi)[-1 if lo else 0]
+        return shift(x[0], x[1], ratio, line), "Kalshi, stretched past its last price", False
+    return None
+
+
+def no_vig(o, u):
+    return implied(o) / (implied(o) + implied(u))
 
 
 def main():
@@ -725,28 +1012,26 @@ def main():
     note("Kalshi", not failed, f"{len(props)} player prices and {len(wins)} game prices" + (f". No answer this time for {', '.join(failed.values())}" if failed else ""))
     hist["kalshi"] = {"at": kat, "props": props, "wins": wins}
     write("history.json", hist)
-    # 4. PrizePicks
-    pp, pat = [], None
+    # 4. The Odds API and ParlayAPI
     try:
-        pp = prizepicks(active)
-        pat = stamp()
-        note("PrizePicks", bool(pp), f"{len(pp)} lines" if pp else "answered, but with no lines this board can use")
-    except Exception as e:
-        why = "blocked this server, which is normal for GitHub. Use Quick-Paste for its lines" if getattr(e, "code", 0) in (403, 429) else f"{type(e).__name__}: {e}"
-        note("PrizePicks", False, why)
-        b = old.get("prizepicks") or {}
-        if b.get("at") and (NOW - when(b["at"])).total_seconds() < 7200:
-            pp, pat = b["rows"], b["at"]
+        paid_feeds(hist, games)
+    except Exception as e:  # nothing here may stop the free feeds
+        note("Paid feeds", False, type(e).__name__)
     # 5. Match everything
-    data = build(hist, sp, games, inj, props, wins, pp)
-    data.update(last_updated=stamp(), seconds=round(time.time() - t0), status=status, mlb_next=mlb_next, kalshi_at=kat, prizepicks={"at": pat, "rows": pp})
+    data = build(hist, sp, games, inj, props, wins)
+    data.update(last_updated=stamp(), seconds=round(time.time() - t0), status=status, mlb_next=mlb_next, kalshi_at=kat, credits={k: {q: v.get(q) for q in ("left", "at", "allow", "spent")} for k, v in hist.get("credits", {}).items()}, forced=FORCE,
+                paid_at={"parlay": {L: x.get("at") for L, x in hist["odds"]["parlay"].items()}, "main": {L: x["at"] for L, x in hist["odds"]["main"].items()}})
+    write("history.json", hist)
     write("data.json", data)
     print(f"data.json written in {data['seconds']} s:", os.path.getsize(path("data.json")) // 1024, "KB;", {k: len(v) for k, v in data["flags"].items()})
 
 
-def build(hist, sp, games, inj, props, wins, pp):
-    leagues, lines = {}, []
-    flags = {"power": [], "flex": [], "smash": []}
+def build(hist, sp, games, inj, props, wins):
+    leagues, lines, mkts = {}, [], []
+    flags = {"power": [], "flex": [], "value": [], "smash": []}
+    odds, snap, t_now = hist["odds"], hist.setdefault("snap", {}), round(NOW.timestamp() / 60)
+    young = lambda at: at and (NOW - when(at)).total_seconds() < BOOK_AGE
+    seen = set()
     for L in LEAGUE:
         S, cols = hist[L], COL[L]
         teams = {a: S["teams"][a] for a in S["teams"] if S["n"].get(a, 0) >= (3 if L == "NFL" else 8)}
@@ -804,33 +1089,77 @@ def build(hist, sp, games, inj, props, wins, pp):
                 g = i is not None and nxt.get(P[i]["t"])
                 if g and same_game(g[0], r["ev"]):
                     steps[i, r["stat"]][r["line"]] = (r["bid"] + r["ask"]) / 200
-        board = collections.defaultdict(list)
-        for r in pp:
-            i = find(r["player"]) if r["sport"] == L else None
-            if i is not None:
-                board[i, r["stat"]].append((r["line"], r["kind"]))
-        for i, key in sorted(set(steps) | set(board)):
+        # Sportsbook and PrizePicks lines, by player and stat
+        board, books = {}, collections.defaultdict(dict)
+        src = [(odds["parlay"].get(L, {}).get("at"), r) for r in odds["parlay"].get(L, {}).get("rows", [])] + [(x["at"], r) for x in odds["props"].values() if x["sport"] == L for r in x["rows"]]
+        for at, r in src:  # The Odds API comes second, so its price wins where both have one
+            i = find(r[1])
+            kind = MARKETS[L][r[2]][1]
+            if i is not None and P[i]["k"] != kind:
+                i = next((q for q in who[clean(r[1])] if P[q]["k"] == kind and P[q]["t"] in nxt), None)
+            if i is None or nxt[P[i]["t"]][0]["id"] != r[4]:
+                continue
+            if r[0] == "P":
+                board[i, r[2]] = (r[3], at, r[5])
+            elif young(at):
+                old = books[i, r[2]].get(r[0])
+                p = round(no_vig(r[5], r[6]), 4)
+                if not old or at > old[4] or at == old[4] and abs(p - .5) < abs(old[1] - .5):  # the main line is the one nearest to even
+                    books[i, r[2]][r[0]] = [r[3], p, r[5], r[6], at]
+        for i, key in sorted(set(steps) | set(board) | set(books)):
             p = P[i]
             g, opp = nxt[p["t"]]
-            lad = [[a, round(b, 4)] for a, b in sorted(steps.get((i, key), {}).items())]
+            M = {"sport": L, "p": i, "stat": key, "game": g["id"], "k": [[a, round(b, 4)] for a, b in sorted(steps.get((i, key), {}).items())], "pin": books[i, key].get("N"), "fd": books[i, key].get("F")}
+            pp = board.get((i, key))
+            # Movement: today's chance against the oldest one kept from the last 24 hours, at the same line
+            tag = f"{L}|{p['id']}|{key}|{g['id']}"
+            seen.add(tag)
+            S1 = [x for x in snap.get(tag, []) if t_now - x[0] <= 1500]
+            now_line = min(M["k"], key=lambda q: abs(q[1] - .5)) if M["k"] else (M["fd"] or M["pin"] or [None])[:2]
+            if S1:
+                x = S1[0]
+                then = next((q for q in S1 if q[1] is not None), None)
+                now = fair_over({"k": M["k"]} if M["k"] else {"fd": M["fd"], "pin": M["pin"]}, then[1], phi[key]) if then else None
+                first = next((q for q in S1 if q[3] is not None), None)
+                M["mv"] = dict(h=round((t_now - x[0]) / 60, 1), d=round((now[0] - then[2]) * 100, 1) if now and now[2] else None, line=[first[3], pp[0]] if first and pp and first[3] != pp[0] else None)
+            if not S1 or t_now - S1[-1][0] >= 175 or pp and S1[-1][3] != pp[0]:
+                S1.append([t_now, *(now_line if len(now_line) == 2 else [None, None]), pp and pp[0]])
+            snap[tag] = S1
+            mkts.append(M)
             vec = [MARKETS[L][key][2].get(c, 0) for c in cols[p["k"]]]
             m = dot(vec, matchup(L, p["l"], al.get(opp, {}).get(p["p"]), mean.get(p["p"])))
             give = {t: dot(vec, a[p["p"]]) for t, a in al.items() if p["p"] in a}
             rank = 1 + sum(v > give[opp] + 1e-9 for v in give.values()) if opp in give else None  # 1st gives up the most
-            for line, kind in board.get((i, key)) or [(min(lad, key=lambda s: abs(s[1] - .5))[0], None)]:
-                fair, exact = ladder_at(lad, line)
-                basis = "Kalshi" if fair else "model"
-                fair = fair or model_chance(L, p, key, phi[key], m, line)
-                side, c = ("Over", fair) if fair >= .5 else ("Under", 1 - fair)
-                flag = "power" if c >= POWER else "flex" if c >= FLEX else None
-                # Discounted and boosted PrizePicks lines pay differently, so the standard break-evens do not fit them.
-                # Without PrizePicks, only a Kalshi line close enough to even to be a standard PrizePicks line counts.
-                if (inj[L].get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve") or (kind != "standard" if kind else c > .65):
-                    flag = None
-                lines.append(dict(sport=L, p=i, stat=key, line=line, game=g["id"], src="PrizePicks" if kind else "Kalshi", kind=kind, basis=basis, exact=exact, side=side,
-                                  chance=round(c, 4), odds=odds_of(c), proj=round(m, 1), rank=rank, of=len(give), flag=flag, steps=lad))
-                if flag:
-                    flags[flag].append(dict(sport=L, pick=f"{p['n']} {side} {line:g} {MARKETS[L][key][0]}", chance=round(c, 4), proj=round(m, 1), rank=rank, line_from="PrizePicks" if kind else "Kalshi, check PrizePicks has it", chance_from=basis, game=g["id"]))
+            gone = (inj[L].get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve")
+            rows = [("PrizePicks", pp[0], pp[1])] if pp else []
+            only = pp and pp[2]  # some PrizePicks lines can only be played one way
+            if M["fd"]:
+                rows.append(("FanDuel", M["fd"][0], M["fd"][4]))
+            if not rows:
+                rows = [("Kalshi", now_line[0], None)]
+            for app, line, at in rows:
+                got = fair_over(M, line, phi[key], skip=app)
+                if not got and app == "FanDuel":
+                    continue  # nothing independent to compare its price with
+                f, basis, sure = got or (model_chance(L, p, key, phi[key], m, line), "recent games only", False)
+                side, c = ("Over", f) if f >= .5 else ("Under", 1 - f)
+                row = dict(m=len(mkts) - 1, line=line, src=app, at=at, basis=basis, sure=sure, flag=None)
+                if app == "FanDuel":  # the side with the better value at FanDuel's price
+                    ev = [f / implied(M["fd"][2]) - 1, (1 - f) / implied(M["fd"][3]) - 1]
+                    q = ev[1] > ev[0]
+                    side, c = ("Under", 1 - f) if q else ("Over", f)
+                    row.update(price=M["fd"][2 + q], ev=round(ev[q], 4))
+                    if ev[q] >= .01 and sure and not gone:
+                        row["flag"] = "value"
+                elif app == "PrizePicks" and c > .75:
+                    row["odd"] = True  # standard lines are never this lopsided, so it is most likely a goblin, a demon or an old line
+                elif sure and not gone and not (app == "Kalshi" and c > .65) and not (app == "PrizePicks" and only and only != side[0]):
+                    # Without a PrizePicks line, only a Kalshi line close enough to even to be a standard PrizePicks line counts
+                    row["flag"] = "power" if c >= POWER else "flex" if c >= FLEX else None
+                row.update(side=side, chance=round(c, 4), odds=odds_of(c), proj=round(m, 1), rank=rank, of=len(give))
+                lines.append(row)
+                if row["flag"]:
+                    flags[row["flag"]].append(dict(sport=L, pick=f"{p['n']} {side} {line:g} {MARKETS[L][key][0]}", chance=round(c, 4), ev=row.get("ev"), rank=rank, line_from=app if app != "Kalshi" else "Kalshi, check PrizePicks has it", chance_from=basis, game=g["id"]))
         # Fantasy: a safe starter facing one of the ten or so teams that give up the most to the position
         level = {}
         pts = {i: dot(FANTASY[L][p["k"]], p["a"]) for i, p in enumerate(P)}
@@ -855,9 +1184,17 @@ def build(hist, sp, games, inj, props, wins, pp):
         q = [k.get(KTEAM[g["sport"]].get(g[s], g[s])) for s in ("home", "away")]
         if any(q):  # [bid, ask] in cents for the home team, then the away team
             g["kalshi"] = q
-        ml = [implied(x) for x in (g.get("odds") or {}).get("ml") or [None, None]]
-        if all(ml):
-            g["fair"] = round(ml[0] / sum(ml), 4)
+        x = odds["main"].get(g["sport"])
+        if x and g["state"] == "pre" and (NOW - when(x["at"])).total_seconds() < 12 * 3600 and g["id"] in x["games"]:
+            q = x["games"][g["id"]]
+            g["pin"], g["fd"], g["odds_at"] = q.get("pinnacle"), q.get("fanduel"), x["at"]
+        for book, o in (("Pinnacle", g.get("pin")), ("FanDuel", g.get("fd")), (g.get("book"), g.get("odds"))):  # the first one with a two-way price gives the fair chance
+            if o and all(o["ml"]):
+                g["fair"], g["fair_from"] = round(no_vig(*o["ml"]), 4), book
+                break
+        g["moves"] = [m for m in odds["parlay"].get(g["sport"], {}).get("moves", []) if m["game"] == g["id"]] if g["state"] == "pre" else []
+    for k in [k for k in snap if k not in seen]:
+        del snap[k]
     days = sorted({r[0] for l in leagues.values() for p in l["p"] for r in p["g"][:20]})
     at = {d: i for i, d in enumerate(days)}
     for L, l in leagues.items():
@@ -865,9 +1202,10 @@ def build(hist, sp, games, inj, props, wins, pp):
             p["g"] = [[at[r[0]]] + r[1:] for r in p["g"][:5 if L == "MLB" else 20]]
     flags["power"].sort(key=lambda r: -r["chance"])
     flags["flex"].sort(key=lambda r: -r["chance"])
+    flags["value"].sort(key=lambda r: -r["ev"])
     flags["smash"].sort(key=lambda r: -r["points"])
     markets = {L: {k: dict(label=m[0], kind=m[1], v=[m[2].get(c, 0) for c in COL[L][m[1]]], names=m[3]) for k, m in M.items()} for L, M in MARKETS.items()}
-    return dict(v=1, days=days, markets=markets, leagues=leagues, games=games, inj=inj, lines=lines, flags=flags, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
+    return dict(v=2, days=days, markets=markets, leagues=leagues, games=games, inj=inj, mkts=mkts, lines=lines, flags=flags, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
 
 
 if __name__ == "__main__":
