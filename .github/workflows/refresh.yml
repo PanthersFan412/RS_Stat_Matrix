@@ -1,0 +1,60 @@
+name: Refresh data
+ 
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # every 15 minutes; GitHub can start late when it is busy
+  workflow_dispatch:         # adds the "Run workflow" button
+  push:
+    branches: [main]
+    paths: [index.html, update_data.py, .github/workflows/refresh.yml]
+ 
+permissions:
+  contents: write   # save data.json to the repository
+  pages: write      # put the site online
+  id-token: write   # required by GitHub Pages
+ 
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+ 
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref_name }}   # the newest commit, even if this run waited in line
+          fetch-depth: 2
+ 
+      - name: Fetch new data
+        run: python3 update_data.py
+ 
+      - name: Save the data to the repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data.json history.json
+          if git diff --cached --quiet; then echo "Nothing changed"; exit 0; fi
+          # Replace the last data commit instead of adding 96 a day, so the repository stays small
+          if [ "$(git log -1 --pretty=%s)" = "Update data" ] && git rev-parse -q --verify HEAD^ >/dev/null; then
+            git commit --quiet --amend --no-edit --date=now
+            git push --quiet --force-with-lease
+          else
+            git commit --quiet -m "Update data"
+            git push --quiet
+          fi
+ 
+      # A push made by a workflow does not rebuild GitHub Pages, so this publishes the site directly
+      - name: Collect the site
+        run: mkdir _site && cp index.html data.json _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+ 
