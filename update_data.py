@@ -1,0 +1,874 @@
+"""Keyless data updater for the Sports Betting | Fantasy Sports dashboard.
+
+Run:  python update_data.py
+Needs only Python 3.11 or newer. No pip installs, no API keys, no paid credits.
+
+It writes two files next to itself:
+  data.json     everything the website reads, with a last_updated UTC time
+  history.json  a cache of finished games, so each game's box score is downloaded only once
+
+The first run downloads the whole season and takes a few minutes. Later runs take about a minute.
+Every feed is wrapped in try/except: if one is down or blocked, the others still update, the run still
+ends cleanly, and the website shows which feed failed.
+"""
+import json, os, re, time, math, html, unicodedata, collections, urllib.request, urllib.error
+import datetime as dt
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NOW = dt.datetime.now(dt.timezone.utc)
+AGENT = {"User-Agent": "sports-dashboard/1.0", "Accept": "application/json, text/html"}
+# PrizePicks gets ordinary browser headers. If it still answers with a CAPTCHA, the script stops asking.
+BROWSER = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Accept": "application/json"}
+ESPN = ["https://site.api.espn.com/apis/site/v2/sports/", "https://site.web.api.espn.com/apis/site/v2/sports/"]
+LEAGUE = {"NFL": "football/nfl", "NBA": "basketball/nba", "NHL": "hockey/nhl", "MLB": "baseball/mlb"}
+SEASON = {"NFL": ((9, 1), (1, 15)), "NBA": ((10, 15), (4, 20)), "NHL": ((9, 28), (4, 25)), "MLB": ((3, 20), (10, 5))}  # regular season window
+AHEAD = {"NFL": 7, "NBA": 2, "NHL": 2, "MLB": 2}  # days of upcoming games to show
+FLEX, POWER = .5434, .5774
+
+# The numbers kept for each player and game. S is every skater, hitter and player; G is goalies and pitchers.
+COL = {
+    "NBA": {"S": ["pts", "fg3", "fgm", "fga", "ftm", "fta", "reb", "ast", "stl", "blk", "tov"]},
+    "NHL": {"S": ["g", "a", "ppp", "sog", "hit", "blk", "pm"], "G": ["w", "ga", "sv", "so"]},
+    "NFL": {"S": ["py", "ptd", "int", "ry", "rtd", "rec", "recy", "retd", "fl", "cmp", "att", "tgt", "car"]},
+    "MLB": {"S": ["ab", "h", "r", "hr", "rbi", "sb", "bb", "k", "tb"], "G": ["outs", "h", "er", "bb", "k", "w", "l", "sv", "st"]},
+}
+# key: (label, player kind, {stat: weight}, names other sites use, Kalshi series)
+MARKETS = {
+    "NBA": {
+        "pts": ("Points", "S", {"pts": 1}, ["points", "pts"], "KXNBAPTS"),
+        "reb": ("Rebounds", "S", {"reb": 1}, ["rebounds", "rebs", "reb"], "KXNBAREB"),
+        "ast": ("Assists", "S", {"ast": 1}, ["assists", "asts", "ast"], "KXNBAAST"),
+        "fg3": ("3-Pointers", "S", {"fg3": 1}, ["3-pt made", "3-pointers made", "made threes", "threes", "3pm", "3-pointers"], "KXNBA3PT"),
+        "pra": ("Pts+Rebs+Asts", "S", {"pts": 1, "reb": 1, "ast": 1}, ["pts+rebs+asts", "points+rebounds+assists", "pra"], "KXNBAPRA"),
+        "pr": ("Pts+Rebs", "S", {"pts": 1, "reb": 1}, ["pts+rebs", "points+rebounds"], "KXNBAPR"),
+        "pa": ("Pts+Asts", "S", {"pts": 1, "ast": 1}, ["pts+asts", "points+assists"], "KXNBAPA"),
+        "ra": ("Rebs+Asts", "S", {"reb": 1, "ast": 1}, ["rebs+asts", "rebounds+assists"], "KXNBARA"),
+        "stl": ("Steals", "S", {"stl": 1}, ["steals"], "KXNBASTL"),
+        "blk": ("Blocks", "S", {"blk": 1}, ["blocked shots", "blocks"], "KXNBABLK"),
+        "stk": ("Blks+Stls", "S", {"stl": 1, "blk": 1}, ["blks+stls", "steals+blocks", "blocks+steals"], "KXNBASTOCK"),
+        "tov": ("Turnovers", "S", {"tov": 1}, ["turnovers"], None),
+    },
+    "NHL": {
+        "sog": ("Shots on goal", "S", {"sog": 1}, ["shots on goal", "sog", "shots"], None),
+        "pts": ("Points", "S", {"g": 1, "a": 1}, ["points", "pts"], "KXNHLPTS"),
+        "g": ("Goals", "S", {"g": 1}, ["goals"], "KXNHLGOAL"),
+        "a": ("Assists", "S", {"a": 1}, ["assists"], "KXNHLAST"),
+        "ppp": ("Power-play points", "S", {"ppp": 1}, ["power play points", "pp points"], None),
+        "hit": ("Hits", "S", {"hit": 1}, ["hits"], None),
+        "blk": ("Blocked shots", "S", {"blk": 1}, ["blocked shots", "blocks"], None),
+        "sv": ("Saves", "G", {"sv": 1}, ["goalie saves", "saves"], "KXNHLSAVE"),
+        "ga": ("Goals against", "G", {"ga": 1}, ["goals allowed", "goals against"], None),
+    },
+    "NFL": {
+        "py": ("Passing yards", "S", {"py": 1}, ["pass yards", "passing yards", "pass yds"], "KXNFLPASSYDS"),
+        "ptd": ("Passing TDs", "S", {"ptd": 1}, ["pass tds", "passing tds", "passing touchdowns"], "KXNFLPASSTDS"),
+        "cmp": ("Completions", "S", {"cmp": 1}, ["pass completions", "completions"], "KXNFLPASSCOMP"),
+        "att": ("Pass attempts", "S", {"att": 1}, ["pass attempts", "passing attempts"], "KXNFLPASSATT"),
+        "int": ("Interceptions", "S", {"int": 1}, ["int", "interceptions", "interceptions thrown"], "KXNFLPASSINT"),
+        "ry": ("Rushing yards", "S", {"ry": 1}, ["rush yards", "rushing yards", "rush yds"], "KXNFLRSHYDS"),
+        "car": ("Rush attempts", "S", {"car": 1}, ["rush attempts", "rushing attempts", "carries"], "KXNFLRSHATT"),
+        "recy": ("Receiving yards", "S", {"recy": 1}, ["receiving yards", "rec yards", "receiving yds"], "KXNFLRECYDS"),
+        "rec": ("Receptions", "S", {"rec": 1}, ["receptions"], "KXNFLREC"),
+        "tgt": ("Targets", "S", {"tgt": 1}, ["rec targets", "targets"], None),
+        "rry": ("Rush+Rec yards", "S", {"ry": 1, "recy": 1}, ["rush+rec yds", "rush+rec yards", "rushing+receiving yards"], "KXNFLRRYDS"),
+    },
+    "MLB": {
+        "h": ("Hits", "S", {"h": 1}, ["hits"], "KXMLBHIT"),
+        "tb": ("Total bases", "S", {"tb": 1}, ["total bases"], "KXMLBTB"),
+        "hr": ("Home runs", "S", {"hr": 1}, ["home runs"], "KXMLBHR"),
+        "r": ("Runs", "S", {"r": 1}, ["runs"], None),
+        "rbi": ("RBIs", "S", {"rbi": 1}, ["rbis", "rbi"], "KXMLBRBI"),
+        "hrr": ("Hits+Runs+RBIs", "S", {"h": 1, "r": 1, "rbi": 1}, ["hits+runs+rbis", "h+r+rbi"], "KXMLBHRR"),
+        "k": ("Pitcher strikeouts", "G", {"k": 1}, ["pitcher strikeouts", "strikeouts", "strikeouts thrown"], "KXMLBKS"),
+        "outs": ("Pitching outs", "G", {"outs": 1}, ["pitching outs", "outs recorded"], "KXMLBOUTS"),
+        "er": ("Earned runs", "G", {"er": 1}, ["earned runs allowed", "earned runs"], None),
+    },
+}
+GAME_SERIES = {"NFL": "KXNFLGAME", "NBA": "KXNBAGAME", "NHL": "KXNHLGAME", "MLB": "KXMLBGAME"}
+# Kalshi's team codes where they differ from ESPN's
+KTEAM = {"NFL": {"JAX": "JAC", "WSH": "WAS"}, "NBA": {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}, "NHL": {}, "MLB": {"ARI": "AZ", "CHW": "CWS"}}
+PP_LEAGUE = {"NBA": 7, "NFL": 9, "NHL": 8, "MLB": 2}
+
+status = {}  # feed: {ok, note, at}
+
+
+def note(feed, ok, text):
+    status[feed] = {"ok": bool(ok), "note": text, "at": stamp()}
+    print(("ok    " if ok else "FAILED"), feed + ":", text, flush=True)
+
+
+def stamp():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get(url, headers=AGENT, tries=3, raw=False, wait=2):
+    """Download one page. Raises after the last try."""
+    for n in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                body = r.read()
+            return body.decode("utf-8", "replace") if raw else json.loads(body)
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403, 404, 406) or n == tries - 1:
+                raise
+            time.sleep(wait * (n + 1) * (3 if e.code == 429 else 1))
+        except (OSError, ValueError):
+            if n == tries - 1:
+                raise
+            time.sleep(wait * (n + 1))
+
+
+def espn(path):
+    """ESPN serves the same feed from two addresses. Try the second when the first fails."""
+    try:
+        return get(ESPN[0] + path, tries=2)
+    except (OSError, ValueError):
+        return get(ESPN[1] + path, tries=2)
+
+
+def num(x, i=0):
+    """First (or i-th) number in '7-15', '26/41', '1,204' or '12'."""
+    try:
+        v = float(re.split(r"(?<=\d)[-/]", str(x).replace(",", ""))[i])
+        return int(v) if v == int(v) else v
+    except (ValueError, IndexError):
+        return 0
+
+
+def minutes(x):
+    q = str(x or "0:0").split(":")
+    return round(int(q[0]) + int(q[1]) / 60, 1) if len(q) == 2 and q[0].isdigit() and q[1].isdigit() else 0
+
+
+def clean(n):
+    """One spelling for a name: no accents, dots, Jr. or III."""
+    n = unicodedata.normalize("NFKD", n or "").encode("ascii", "ignore").decode().lower().replace("-", " ")
+    return re.sub(r"\s+", " ", re.sub(r"\b(jr|sr|ii|iii|iv)\b|[^a-z ]", "", n)).strip()
+
+
+def when(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def us_day(s):
+    """The US calendar day of a UTC start time, so a late game is not counted as the next day."""
+    return (when(s) - dt.timedelta(hours=6)).date().isoformat()
+
+
+def ktag(g):
+    """How Kalshi's event names spell this game: its US date, then both teams."""
+    k = KTEAM[g["sport"]]
+    a, h = k.get(g["away"], g["away"]), k.get(g["home"], g["home"])
+    return dt.date.fromisoformat(us_day(g["start"])).strftime("%y%b%d").upper(), (a + h, h + a)
+
+
+def same_game(g, ev):
+    day, ends = ktag(g)
+    return ev.startswith(day) and ev.endswith(ends)
+
+
+def odds_of(p):
+    """American odds for a probability from 0 to 1."""
+    p = min(.995, max(.005, p))
+    return round(-100 * p / (1 - p)) if p >= .5 else round(100 * (1 - p) / p)
+
+
+def implied(o):
+    return None if not o else 100 / (o + 100) if o > 0 else -o / (100 - o)
+
+
+# ---------------------------------------------------------------- season box scores
+def season_of(L):
+    """Year the current season began. A new season takes over after three weeks, when it has enough games."""
+    (m, d), _ = SEASON[L]
+    start = dt.date(NOW.year, m, d)
+    return NOW.year if NOW.date() >= start + dt.timedelta(21) else NOW.year - 1
+
+
+def blank(L, year):
+    return {"year": year, "ids": [], "last": None, "n": {}, "al": {}, "teams": {}, "p": {}, "pen": {}, "pos": {}, "posday": None}
+
+
+def add_player(S, L, pid, name, team, pos, kind, row):
+    p = S["p"].setdefault(pid, {"n": name, "k": kind, "c": {}, "s": None, "g": []})
+    p["n"], p["t"] = name, team
+    p["c"][pos] = p["c"].get(pos, 0) + 1
+    p["g"].append(row)
+    s = p["s"] or [0] * (len(row) - 2)  # games, usage, then every stat
+    p["s"] = [round(a + b, 1) for a, b in zip(s, [1] + row[3:])]
+    if len(p["g"]) > 45:  # nothing older changes a projection
+        p["g"] = p["g"][-45:]
+
+
+def add_allowed(S, opp, pos, vec):
+    a = S["al"].setdefault(opp, {}).setdefault(pos, [0] * len(vec))
+    for i, x in enumerate(vec):
+        a[i] = round(a[i] + x, 1)
+
+
+MAJOR = re.compile(r"maj|misconduct|fight|instig|aggressor|^PS-|failed shot|^\d+$|^penalty$", re.I)
+NOT_PENALTY = {"faceoff", "stoppage", "hit", "giveaway", "takeaway", "period-start", "period-end", "game-end", "delayed-penalty", "shootout-complete", "failed-shot-attempt", "challenge", "shot-on-goal", "shot-missed", "shot-blocked", "goal"}
+OUTFIELD = {"LF": "OF", "CF": "OF", "RF": "OF"}
+
+
+def add_game(L, S, j):
+    """Fold one finished ESPN box score into the season."""
+    c = j["header"]["competitions"][0]
+    day = us_day(c["date"])
+    T = {t["team"]["id"]: dict(a=t["team"]["abbreviation"], n=t["team"]["displayName"], home=t["homeAway"] == "home", score=num(t.get("score")), won=bool(t.get("winner"))) for t in c["competitors"]}
+    boxes = j.get("boxscore", {}).get("players", [])
+    if len(T) != 2 or len(boxes) != 2:
+        return False
+    other = {a: b for a, b in (list(T), list(T)[::-1])}
+    plays = j.get("plays", [])
+    ppp = collections.Counter()
+    if L == "NHL":
+        for p in plays:
+            if p.get("scoringPlay") and p.get("strength", {}).get("abbreviation") == "power-play" and p["period"]["number"] < 5:
+                for a in p.get("participants", []):
+                    if a.get("type") in ("scorer", "assister"):
+                        ppp[a["athlete"]["id"]] += 1
+            kind = p["type"].get("abbreviation") or ""
+            tid, who = (p.get("team") or {}).get("id"), [(a.get("athlete") or {}).get("id") for a in p.get("participants", [])]
+            if tid in T and who and kind not in NOT_PENALTY and not MAJOR.search(kind):
+                S["pen"].setdefault(T[tid]["a"], [0, 0])[0] += 1
+                S["pen"].setdefault(T[other[tid]]["a"], [0, 0])[1] += 1
+                if len(who) > 1 and who[1]:
+                    S.setdefault("drawn", {})[who[1]] = S.setdefault("drawn", {}).get(who[1], 0) + 1
+    for box in boxes:
+        tid = box["team"]["id"]
+        t, o = T[tid], T[other[tid]]
+        S["teams"][t["a"]] = t["n"]
+        S["n"][t["a"]] = S["n"].get(t["a"], 0) + 1
+        head = [day, int(not t["home"]), o["a"]]
+        nfl = {}
+        goalies = []
+        for s in box["statistics"]:
+            for x in s.get("athletes", []):
+                if not x.get("stats"):
+                    continue
+                a = x["athlete"]
+                pid, name = a["id"], a["displayName"]
+                pos = ((x.get("position") if L == "MLB" else None) or a.get("position") or {}).get("abbreviation")
+                v = dict(zip((s.get("names") if L == "NHL" else None) or s.get("keys") or s.get("names") or [], x["stats"]))
+                if L == "NBA":
+                    mins = num(v.get("minutes"))
+                    if not mins or not pos:
+                        continue
+                    pos = {"PG": "G", "SG": "G", "SF": "F", "PF": "F"}.get(pos, pos)
+                    fg, th, ft = v.get("fieldGoalsMade-fieldGoalsAttempted"), v.get("threePointFieldGoalsMade-threePointFieldGoalsAttempted"), v.get("freeThrowsMade-freeThrowsAttempted")
+                    vec = [num(v.get("points")), num(th), num(fg), num(fg, 1), num(ft), num(ft, 1)] + [num(v.get(k)) for k in ("rebounds", "assists", "steals", "blocks", "turnovers")]
+                    if pos in ("G", "F", "C"):
+                        add_player(S, L, pid, name, t["a"], pos, "S", head + [mins] + vec)
+                        add_allowed(S, o["a"], pos, vec)
+                elif L == "NHL":
+                    toi = minutes(v.get("timeOnIce"))
+                    if pos == "G":
+                        if toi:
+                            goalies.append((toi, pid, name, v))
+                    elif pos in ("C", "LW", "RW", "D"):
+                        vec = [num(v.get("goals")), num(v.get("assists")), ppp[pid], num(v.get("shotsTotal")), num(v.get("hits")), num(v.get("blockedShots")), num(v.get("plusMinus"))]
+                        add_player(S, L, pid, name, t["a"], pos, "S", head + [toi] + vec)
+                        add_allowed(S, o["a"], pos, vec)
+                elif L == "NFL":
+                    r = nfl.setdefault(pid, [name] + [0] * 13)
+                    k = s.get("name")
+                    if k == "passing":
+                        r[1], r[2], r[3] = num(v.get("passingYards")), num(v.get("passingTouchdowns")), num(v.get("interceptions"))
+                        r[10], r[11] = num(v.get("completions/passingAttempts")), num(v.get("completions/passingAttempts"), 1)
+                    elif k == "rushing":
+                        r[4], r[5], r[13] = num(v.get("rushingYards")), num(v.get("rushingTouchdowns")), num(v.get("rushingAttempts"))
+                    elif k == "receiving":
+                        r[6], r[7], r[8], r[12] = num(v.get("receptions")), num(v.get("receivingYards")), num(v.get("receivingTouchdowns")), num(v.get("receivingTargets"))
+                    elif k == "fumbles":
+                        r[9] = num(v.get("fumblesLost"))
+                    elif k in ("kickReturns", "puntReturns"):
+                        r[8] += num(v.get("kickReturnTouchdowns")) + num(v.get("puntReturnTouchdowns"))
+                elif s.get("type") == "batting":
+                    pos = OUTFIELD.get(pos, pos)
+                    ab, h, hr, bb = num(v.get("atBats")), num(v.get("hits")), num(v.get("homeRuns")), num(v.get("walks"))
+                    if pos in ("P", None) or ab + bb == 0:
+                        continue
+                    vec = [ab, h, num(v.get("runs")), hr, num(v.get("RBIs")), 0, bb, num(v.get("strikeouts")), h + 3 * hr]
+                    add_player(S, L, pid, name, t["a"], pos, "S", head + [ab + bb] + vec)
+                    if pos not in ("PH", "PR"):
+                        add_allowed(S, o["a"], pos, vec)
+                elif s.get("type") == "pitching":
+                    ip = str(v.get("fullInnings.partInnings") or "0").split(".")
+                    outs = 3 * num(ip[0]) + (num(ip[1]) if len(ip) > 1 else 0)
+                    dec = " ".join(q.get("text", "") for q in x.get("notes") or [])
+                    first = bool(x.get("starter"))
+                    vec = [outs, num(v.get("hits")), num(v.get("earnedRuns")), num(v.get("walks")), num(v.get("strikeouts")), int(dec.startswith("W")), int(dec.startswith("L")), int(dec.startswith("S")), int(first)]
+                    add_player(S, L, "p" + pid, name, t["a"], "SP" if first else "RP", "G", head + [round(outs / 3, 1)] + vec)
+                    if first:
+                        add_allowed(S, o["a"], "SP", vec)
+        for pid, r in nfl.items():
+            pos = S["pos"].get(pid)
+            if pos in ("QB", "RB", "WR", "TE") and any(r[1:]):
+                add_player(S, L, pid, r[0], t["a"], pos, "S", head + [r[12] + r[13] + (r[11] if pos == "QB" else 0)] + r[1:])
+                add_allowed(S, o["a"], pos, r[1:])
+        for toi, pid, name, v in sorted(goalies, key=lambda g: -g[0]):
+            lead = toi == max(g[0] for g in goalies)
+            vec = [int(lead and t["score"] > o["score"]), num(v.get("goalsAgainst")), num(v.get("saves")), int(o["score"] == 0 and toi >= 55)]
+            add_player(S, L, pid, name, t["a"], "G", "G", head + [toi] + vec)
+            add_allowed(S, o["a"], "G", vec)
+    return True
+
+
+def nfl_positions(S):
+    """NFL box scores carry no positions, so they come from the team rosters, once a week."""
+    if S["posday"] and (NOW.date() - dt.date.fromisoformat(S["posday"])).days < 7:
+        return
+    ids = [t["team"]["id"] for t in espn("football/nfl/teams?limit=40")["sports"][0]["leagues"][0]["teams"]]
+    with ThreadPoolExecutor(8) as ex:
+        for j in ex.map(lambda i: espn(f"football/nfl/teams/{i}/roster"), ids):
+            for g in j.get("athletes", []):
+                for a in g["items"]:
+                    p = a["position"]["abbreviation"]
+                    S["pos"][a["id"]] = "RB" if p == "FB" else p
+    S["posday"] = NOW.date().isoformat()
+
+
+def season(L, hist):
+    """Add every finished regular-season game that is not in the cache yet."""
+    year = season_of(L)
+    S = hist.get(L)
+    if not S or S["year"] != year:
+        S = hist[L] = blank(L, year)
+    if L == "NFL":
+        nfl_positions(S)
+    (m1, d1), (m2, d2) = SEASON[L]
+    a, b = dt.date(year, m1, d1), min(dt.date(year + (m2 < m1), m2, d2), NOW.date())
+    if S["last"]:
+        a = max(a, dt.date.fromisoformat(S["last"]) - dt.timedelta(3))
+    if a > b:
+        return S, 0, 0
+    days = [(a + dt.timedelta(i)).strftime("%Y%m%d") for i in range((b - a).days + 1)]
+    have = set(S["ids"])
+
+    def finished(x):
+        return [(e["date"], e["id"]) for e in espn(f"{LEAGUE[L]}/scoreboard?dates={x}&limit=100").get("events", []) if e["status"]["type"]["completed"] and e["season"]["type"] == 2 and e["id"] not in have]
+
+    def box(i):
+        try:
+            return espn(f"{LEAGUE[L]}/summary?event={i}")
+        except (OSError, ValueError):
+            return None
+
+    new = bad = 0
+    with ThreadPoolExecutor(10) as ex:
+        ids = sorted({g for l in ex.map(finished, days) for g in l})
+        for k in range(0, len(ids), 60):  # in batches, so the box scores never pile up in memory
+            for (date, i), j in zip(ids[k:k + 60], ex.map(box, [i for _, i in ids[k:k + 60]])):
+                try:
+                    if j is None:
+                        bad += 1
+                        continue  # not marked as read, so the next run tries it again
+                    if add_game(L, S, j):
+                        new += 1
+                    S["ids"].append(i)
+                except (KeyError, TypeError, ValueError, IndexError) as e:
+                    bad += 1
+                    S["ids"].append(i)
+                    print("skipped", L, "game", i, repr(e))
+    if not bad:
+        S["last"] = b.isoformat()
+    return S, new, bad
+
+
+def mlb_totals(S):
+    """ESPN's box has no steals or total bases by player. MLB's own season totals fill those in, once a day."""
+    if S.get("totday") == NOW.date().isoformat():
+        return
+    j = get(f"https://statsapi.mlb.com/api/v1/stats?stats=season&group=hitting&season={S['year']}&sportId=1&limit=2000&playerPool=ALL")
+    S["tot"] = {clean(x["player"]["fullName"]) + "|" + clean(x["team"]["name"]): [x["stat"]["stolenBases"], x["stat"]["totalBases"], x["stat"]["gamesPlayed"]] for x in j["stats"][0]["splits"] if x.get("team")}
+    S["totday"] = NOW.date().isoformat()
+
+
+def shot_propz(hist):
+    """Shot Propz's free tables: what each NHL team allows to each position. Read once a day, with credit on the site."""
+    old = hist.get("shotpropz")
+    if old and old["day"] == NOW.date().isoformat():
+        return old
+    cell = lambda c: html.unescape(re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", c))).strip()
+    fix, out, upd = {"SJS": "SJ", "TBL": "TB", "LAK": "LA", "NJD": "NJ"}, {}, None
+    for k, page in {"sog": "sog", "g": "goals", "a": "assists", "pts": "points", "ppp": "pp-points"}.items():
+        s = get(f"https://shotpropz.com/nhl/{page}-against-by-position/", raw=True)
+        time.sleep(1)
+        upd = re.search(r"Last updated: ([A-Z][a-z]+ \d+, \d{4})", cell(s)).group(1)
+        T = [[[cell(c) for c in re.findall(r"<t[hd].*?</t[hd]>", r, re.S)] for r in re.findall(r"<tr.*?</tr>", t, re.S)] for t in re.findall(r"<table.*?</table>", s, re.S)]
+        full = [t for t in T if t and t[0][:3] == ["Rk", "Team", "GP"] and len(t) >= 31]
+        if len(full) != 4:
+            raise ValueError("the page layout changed")
+        for t, pos in zip(full, ("C", "LW", "RW", "D")):
+            for r in t[1:]:
+                a = r[1].split()[0]
+                out.setdefault(k, {}).setdefault(fix.get(a, a), {})[pos] = [float(r[3]), int(r[0])]
+    hist["shotpropz"] = {"day": NOW.date().isoformat(), "at": upd, "t": out}
+    return hist["shotpropz"]
+
+
+# ---------------------------------------------------------------- live feeds
+def american(o, *path):
+    for k in path:
+        o = (o or {}).get(k) if isinstance(o, dict) else None
+    x = str(o or "").strip().lower().lstrip("ou+")
+    try:
+        return 100.0 if x == "even" else float(x)
+    except ValueError:
+        return None
+
+
+def schedule(L):
+    """Games from ESPN: live scores, starters, and the DraftKings line ESPN shows."""
+    first = (NOW - dt.timedelta(hours=12)).date()
+    days = [(first + dt.timedelta(i)).strftime("%Y%m%d") for i in range(AHEAD[L] + 1)]
+    out = {}
+    for x in days:
+        for e in espn(f"{LEAGUE[L]}/scoreboard?dates={x}&limit=100").get("events", []):
+            c = e["competitions"][0]
+            t = {q["homeAway"]: q for q in c["competitors"]}
+            if len(t) != 2 or e["season"]["type"] not in (2, 3):
+                continue
+            o = next(iter(c.get("odds") or []), None) or {}
+            g = dict(id=e["id"], sport=L, start=e["date"], state=e["status"]["type"]["state"], detail=e["status"]["type"].get("shortDetail"),
+                     home=t["home"]["team"]["abbreviation"], away=t["away"]["team"]["abbreviation"], homeName=t["home"]["team"]["displayName"], awayName=t["away"]["team"]["displayName"],
+                     score=[num(t["home"].get("score")), num(t["away"].get("score"))], book=(o.get("provider") or {}).get("displayName") or (o.get("provider") or {}).get("name"))
+            g["odds"] = dict(ml=[american(o, "moneyline", s, "close", "odds") for s in ("home", "away")], spread=american(o, "pointSpread", "home", "close", "line"),
+                             spreadOdds=[american(o, "pointSpread", s, "close", "odds") for s in ("home", "away")], total=american(o, "total", "over", "close", "line"),
+                             totalOdds=[american(o, "total", s, "close", "odds") for s in ("over", "under")]) if o else None
+            for s in ("home", "away"):
+                p = next(iter(t[s].get("probables") or []), None)
+                if p and p.get("athlete"):
+                    g[s + "Starter"] = [p["athlete"]["displayName"], (p.get("status") or {}).get("name") or "Expected"]
+            out[e["id"]] = g
+    return list(out.values())
+
+
+def nhl_scores(games):
+    """NHL's own scoreboard is quicker than ESPN's during games."""
+    j = get("https://api-web.nhle.com/v1/score/now")
+    fix, n = {"SJS": "SJ", "TBL": "TB", "LAK": "LA", "NJD": "NJ"}, 0
+    for x in j.get("games", []):
+        h, a = (fix.get(x[k]["abbrev"], x[k]["abbrev"]) for k in ("homeTeam", "awayTeam"))
+        g = next((g for g in games if g["sport"] == "NHL" and (g["home"], g["away"]) == (h, a) and us_day(g["start"]) == us_day(x["startTimeUTC"])), None)
+        if g and x["gameState"] in ("LIVE", "CRIT", "OFF", "FINAL"):
+            g["score"], n = [x["homeTeam"].get("score", 0), x["awayTeam"].get("score", 0)], n + 1
+            live = x["gameState"] in ("LIVE", "CRIT")
+            g["state"] = "in" if live else "post"
+            if live:
+                g["detail"] = f"P{x.get('period', '')} {(x.get('clock') or {}).get('timeRemaining', '')}".strip()
+    return len(j.get("games", [])), n
+
+
+def mlb_schedule():
+    """MLB's own schedule: next games and probable pitchers. Empty in the off-season."""
+    a = NOW.date()
+    j = get(f"https://statsapi.mlb.com/api/v1/schedule?sportId=1&startDate={a}&endDate={a + dt.timedelta(100)}&gameType=R&hydrate=probablePitcher")
+    out = [dict(start=g["gameDate"], home=g["teams"]["home"]["team"]["name"], away=g["teams"]["away"]["team"]["name"],
+                hp=(g["teams"]["home"].get("probablePitcher") or {}).get("fullName"), ap=(g["teams"]["away"].get("probablePitcher") or {}).get("fullName")) for d in j.get("dates", []) for g in d["games"]]
+    return out
+
+
+def injuries(L):
+    out = {}
+    for t in espn(f"{LEAGUE[L]}/injuries").get("injuries", []):
+        for i in t.get("injuries", []):
+            if i.get("status") != "Active":
+                out[clean(i["athlete"]["displayName"])] = [i.get("status"), (i.get("details") or {}).get("type"), i.get("date"), t.get("displayName")]
+    return out
+
+
+def kalshi(games):
+    """Yes bid and ask, in cents, for every open player prop and game winner."""
+    props, wins = [], []
+    active = {g["sport"] for g in games if g["state"] != "post"}
+    todo = [(L, None, s, "") for L, s in GAME_SERIES.items() if L in active] + [(L, k, m[4], "") for L in MARKETS if L in active for k, m in MARKETS[L].items() if m[4]]
+    limit = {L: (NOW + dt.timedelta(AHEAD[L] + 1)).timestamp() for L in LEAGUE}
+    asked, end = len(todo), time.time() + 150
+    # Kalshi limits requests by address, and GitHub's addresses are shared. So this asks about once a second,
+    # and a request that is turned away goes to the back of the line instead of being repeated at once.
+    while todo and time.time() < end:
+        L, key, series, cur = todo.pop(0)
+        time.sleep(1)
+        try:
+            j = get(f"https://external-api.kalshi.com/trade-api/v2/markets?series_ticker={series}&status=open&limit=1000&cursor={cur}", tries=1)
+        except (OSError, ValueError):
+            todo.append((L, key, series, cur))
+            continue
+        for m in j.get("markets", []):
+            try:
+                bid, ask = float(m.get("yes_bid_dollars") or 0), float(m.get("yes_ask_dollars") or 0)
+                if not 0 < bid < ask < 1 or when(m["occurrence_datetime"]).timestamp() > limit[L]:
+                    continue  # with nobody offering one of the sides there is no fair price to read
+                row = dict(sport=L, bid=round(bid * 100, 1), ask=round(ask * 100, 1), ev=m["event_ticker"].split("-", 1)[1])
+                if key is None:
+                    wins.append(dict(row, team=m["ticker"].rsplit("-", 1)[1]))
+                elif m.get("strike_type") == "greater":
+                    props.append(dict(row, stat=key, player=m["yes_sub_title"].rsplit(":", 1)[0], line=m["floor_strike"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if j.get("cursor"):
+            todo.insert(0, (L, key, series, j["cursor"]))
+    return props, wins, {(L, key): series for L, key, series, _ in todo}, asked
+
+
+def prizepicks(active):
+    """PrizePicks' public board. It often answers cloud servers with a CAPTCHA. That is their choice, so this asks once and moves on."""
+    rows = []
+    for L in active:
+        j = get(f"https://api.prizepicks.com/projections?league_id={PP_LEAGUE[L]}&per_page=250&single_stat=true", headers=BROWSER, tries=1)
+        who = {x["id"]: x["attributes"] for x in j.get("included", []) if x["type"] == "new_player"}
+        names = {n: k for k, m in MARKETS[L].items() for n in m[3]}
+        for x in j.get("data", []):
+            a = x["attributes"]
+            p = who.get((((x.get("relationships") or {}).get("new_player") or {}).get("data") or {}).get("id"))
+            key = names.get(re.sub(r"\s*\+\s*", "+", str(a.get("stat_type", "")).lower()))
+            if p and key and a.get("line_score") is not None and a.get("status", "pre_game") == "pre_game":
+                rows.append(dict(sport=L, player=p.get("display_name") or p.get("name"), stat=key, line=float(a["line_score"]), kind=a.get("odds_type") or "standard", start=a.get("start_time")))
+        time.sleep(1.5)
+    return rows
+
+
+# ---------------------------------------------------------------- projections and matching
+# hl: games until a game counts half. k: games of the position average mixed in. s: how much of the opponent's record to believe.
+# Settings were fitted on past games of the 2026-27 season. NFL matchups did not improve projections, so s is 0 there.
+SET = {"NFL": (8, 2, 0), "NBA": (10, 2, .25), "NHL": (45, 4, .5), "MLB": (60, 4, .5)}
+MIN = {"NFL": (3, 3.5), "NBA": (6, 15), "NHL": (5, 12.5), "MLB": (40, 3)}  # games and average usage for a player to be listed
+# Default fantasy points per stat: PPR, ESPN points (NBA, MLB) and Yahoo points (NHL). The website can switch formats.
+FANTASY = {
+    "NFL": {"S": [.04, 4, -2, .1, 6, 1, .1, 6, -2, 0, 0, 0, 0]}, "NBA": {"S": [1, 1, 2, -1, 1, -1, 1, 2, 4, 4, -2]},
+    "NHL": {"S": [6, 4, 2, .9, 0, 1, 2], "G": [5, -3, .6, 5]}, "MLB": {"S": [0, 0, 1, 0, 1, 1, 1, -1, 1], "G": [1, -1, -2, -1, 1, 5, -2, 5, 0]},
+}
+# How many at each position are safe starters in a 12-team league
+STARTERS = {"NFL": {"QB": 8, "RB": 14, "WR": 18, "TE": 6}, "NBA": {"*": 60}, "NHL": {"C": 24, "W": 24, "D": 16, "G": 8}, "MLB": {"C": 6, "1B": 8, "2B": 8, "3B": 8, "SS": 8, "OF": 20, "DH": 5, "SP": 20, "RP": 8}}
+group = lambda L, pos: "*" if L == "NBA" else "W" if L == "NHL" and pos in ("LW", "RW") else pos
+dot = lambda w, v: sum(a * b for a, b in zip(w, v))
+
+
+def build_players(L, S):
+    """Everyone who plays regularly, with a season average and a recent-weighted line that starts from the position average."""
+    out = []
+    for pid, p in S["p"].items():
+        s, n = p["s"], p["s"][0]
+        real = {k: v for k, v in p["c"].items() if k not in ("PH", "PR")} or p["c"]
+        pos = max(real, key=real.get)
+        need, use = MIN[L]
+        if pos == "G" and L == "NHL":
+            use = 0
+        if L == "MLB" and p["k"] == "G":
+            need, use = 15, .8
+        if n < need or s[1] / n < use or pos in ("PH", "PR"):
+            continue
+        avg = [x / n for x in s[2:]]
+        if L == "MLB" and p["k"] == "S":
+            x = (S.get("tot") or {}).get(clean(p["n"]) + "|" + clean(S["teams"].get(p["t"])))
+            if x and x[2]:
+                avg[5], avg[8] = x[0] / x[2], x[1] / x[2]
+        out.append(dict(id=pid.lstrip("p"), n=p["n"], t=p["t"], p=pos, k=p["k"], c=n, u=round(s[1] / n, 1), a=avg, g=p["g"][::-1]))
+    by = collections.defaultdict(list)
+    for p in out:
+        by[p["p"]].append(p["a"])
+    mean = {k: [sum(c) / len(v) for c in zip(*v)] for k, v in by.items()}
+    hl, k0, _ = SET[L]
+    for p in out:
+        if L == "MLB":  # season average, because the season's last games say little about the next season's first
+            w, line = k0 + p["c"], [m * k0 + a * p["c"] for m, a in zip(mean[p["p"]], p["a"])]
+        else:
+            w, line = k0, [m * k0 for m in mean[p["p"]]]
+            for i, row in enumerate(p["g"]):
+                q = .5 ** (i / hl)
+                w += q
+                for j, x in enumerate(row[4:]):
+                    line[j] += q * x
+        p["l"] = [round(x / w, 3) for x in line]
+        p["a"] = [round(x, 3) for x in p["a"]]
+    return out
+
+
+def matchup(L, line, al, mean):
+    s = SET[L][2]
+    if not al or not mean or not s:
+        return line
+    return [x * min(1.35, max(.65, 1 + s * (a / m - 1))) if m > 0 else x for x, a, m in zip(line, al, mean)]
+
+
+def chance_over(m, var, line):
+    """Chance of going over: a bell curve for big totals, a counting distribution for small ones. A tie on a whole number is left out."""
+    m, var = max(m, .02), max(var, m * 1.02, .02)
+    tie = float(line).is_integer()
+    if m > 12:
+        up = .5 * math.erfc((line + (.5 if tie else 0) - m) / math.sqrt(2 * var))
+        lo = .5 * math.erfc((m - line + (.5 if tie else 0)) / math.sqrt(2 * var))
+        return up / (up + lo)
+    r = m * m / (var - m)
+    q = r / (r + m)
+    x = q ** r
+    under = push = 0
+    for i in range(int(line) + 1):
+        if i:
+            x *= (r + i - 1) / i * (1 - q)
+        if tie and i == line:
+            push = x
+        else:
+            under += x
+    return max(0, 1 - under - push) / (1 - push)
+
+
+def model_chance(L, p, key, phi, m, line):
+    """Our own chance of going over, from recent games. Pulled most of the way to even: on 12,301 past NBA lines
+    the raw number was far too sure of itself, and about a third of its lean matched what really happened."""
+    vec = [MARKETS[L][key][2].get(c, 0) for c in COL[L][p["k"]]]
+    x = [dot(vec, g[4:]) for g in p["g"][:20]]
+    a = sum(x) / len(x)
+    own = sum((q - a) ** 2 for q in x) / (len(x) - 1) if len(x) > 1 else 0
+    c = min(.99, max(.01, chance_over(m, (own * len(x) + 8 * phi * m) / (len(x) + 8), line)))
+    return 1 / (1 + math.exp(-.36 * math.log(c / (1 - c))))
+
+
+def ladder_at(steps, line):
+    """Kalshi's chance at a line, read between its two nearest strikes. steps: [[strike, chance], ...], lowest strike first."""
+    lo = [s for s in steps if s[0] <= line]
+    hi = [s for s in steps if s[0] >= line]
+    if lo and lo[-1][0] == line:
+        return lo[-1][1], True
+    if not lo or not hi:
+        return None, False
+    a, b = lo[-1], hi[0]
+    la, lb = (math.log(x / (1 - x)) for x in (a[1], b[1]))
+    z = la + (lb - la) * (line - a[0]) / (b[0] - a[0])
+    return 1 / (1 + math.exp(-z)), False
+
+
+def main():
+    t0 = time.time()
+    path = lambda f: os.path.join(HERE, f)
+
+    def read(f):
+        try:
+            with open(path(f), encoding="utf-8") as h:
+                return json.load(h)
+        except (OSError, ValueError):
+            return {}
+
+    def write(f, x):
+        with open(path(f) + ".tmp", "w", encoding="utf-8") as h:
+            json.dump(x, h, separators=(",", ":"), ensure_ascii=False)
+        os.replace(path(f) + ".tmp", path(f))
+
+    hist, old = read("history.json"), read("data.json")
+    # 1. Season stats
+    for L in LEAGUE:
+        try:
+            S, new, bad = season(L, hist)
+            note(f"ESPN {L} stats", not bad, f"{len(S['ids'])} games in the {S['year']} season, {new} new" + (f", {bad} could not be read" if bad else ""))
+        except Exception as e:  # one league must never stop the others
+            hist.setdefault(L, blank(L, season_of(L)))
+            note(f"ESPN {L} stats", False, f"{type(e).__name__}: {e}. Using the saved numbers")
+        write("history.json", hist)
+    try:
+        mlb_totals(hist["MLB"])
+        note("MLB season totals", True, f"{len(hist['MLB']['tot'])} hitters")
+    except Exception as e:
+        note("MLB season totals", False, f"{type(e).__name__}: {e}")
+    try:
+        sp = shot_propz(hist)
+        note("Shot Propz", True, f"NHL by-position tables, {sp['at']}")
+    except Exception as e:
+        sp = hist.get("shotpropz")
+        note("Shot Propz", False, f"{type(e).__name__}: {e}. " + ("Using the last tables" if sp else "Using ESPN counts instead"))
+    write("history.json", hist)
+    # 2. Schedules, scores, odds and injuries
+    games, inj = [], {}
+    for L in LEAGUE:
+        try:
+            g = schedule(L)
+            games += g
+            note(f"ESPN {L} schedule", True, f"{len(g)} games, {sum(1 for x in g if x['odds'])} with odds")
+        except Exception as e:
+            games += [g for g in old.get("games", []) if g["sport"] == L and (NOW - when(g["start"])).total_seconds() < 43200]
+            note(f"ESPN {L} schedule", False, f"{type(e).__name__}: {e}")
+        try:
+            inj[L] = injuries(L)
+            note(f"ESPN {L} injuries", True, f"{len(inj[L])} listed")
+        except Exception as e:
+            inj[L] = (old.get("inj") or {}).get(L, {})
+            note(f"ESPN {L} injuries", False, f"{type(e).__name__}: {e}. Using the last list")
+    try:
+        n, m = nhl_scores(games)
+        note("NHL scores", True, f"{n} games on the league's scoreboard, {m} scores used")
+    except Exception as e:
+        note("NHL scores", False, f"{type(e).__name__}: {e}. Using ESPN scores")
+    mlb_next = None
+    try:
+        nxt = mlb_schedule()
+        mlb_next = nxt[0]["start"] if nxt else None
+        for x in nxt:
+            for g in games:
+                if g["sport"] == "MLB" and g["homeName"] == x["home"] and abs((when(g["start"]) - when(x["start"])).total_seconds()) < 7200:
+                    for s, p in (("homeStarter", x["hp"]), ("awayStarter", x["ap"])):
+                        if p and s not in g:
+                            g[s] = [p, "Probable"]
+        note("MLB schedule", True, f"next regular-season game {mlb_next[:10]}" if mlb_next else "no games in the next 100 days")
+    except Exception as e:
+        note("MLB schedule", False, f"{type(e).__name__}: {e}")
+    games.sort(key=lambda g: g["start"])
+    active = [L for L in LEAGUE if any(g["sport"] == L and g["state"] == "pre" for g in games)]
+    # 3. Kalshi
+    props, wins, failed, asked = kalshi(games)
+    k = hist.get("kalshi") or {}
+    if failed and k.get("at") and (NOW - when(k["at"])).total_seconds() < 5400:  # fill the gaps with the last run's prices
+        props += [r for r in k["props"] if (r["sport"], r["stat"]) in failed and (r["sport"], r["stat"]) not in {(q["sport"], q["stat"]) for q in props}]
+        wins += [r for r in k["wins"] if (r["sport"], None) in failed and r["sport"] not in {q["sport"] for q in wins}]
+    kat = k.get("at") if asked and len(failed) == asked else stamp()
+    note("Kalshi", not failed, f"{len(props)} player prices and {len(wins)} game prices" + (f". No answer this time for {', '.join(failed.values())}" if failed else ""))
+    hist["kalshi"] = {"at": kat, "props": props, "wins": wins}
+    write("history.json", hist)
+    # 4. PrizePicks
+    pp, pat = [], None
+    try:
+        pp = prizepicks(active)
+        pat = stamp()
+        note("PrizePicks", bool(pp), f"{len(pp)} lines" if pp else "answered, but with no lines this board can use")
+    except Exception as e:
+        why = "blocked this server, which is normal for GitHub. Use Quick-Paste for its lines" if getattr(e, "code", 0) in (403, 429) else f"{type(e).__name__}: {e}"
+        note("PrizePicks", False, why)
+        b = old.get("prizepicks") or {}
+        if b.get("at") and (NOW - when(b["at"])).total_seconds() < 7200:
+            pp, pat = b["rows"], b["at"]
+    # 5. Match everything
+    data = build(hist, sp, games, inj, props, wins, pp)
+    data.update(last_updated=stamp(), seconds=round(time.time() - t0), status=status, mlb_next=mlb_next, kalshi_at=kat, prizepicks={"at": pat, "rows": pp})
+    write("data.json", data)
+    print(f"data.json written in {data['seconds']} s:", os.path.getsize(path("data.json")) // 1024, "KB;", {k: len(v) for k, v in data["flags"].items()})
+
+
+def build(hist, sp, games, inj, props, wins, pp):
+    leagues, lines = {}, []
+    flags = {"power": [], "flex": [], "smash": []}
+    for L in LEAGUE:
+        S, cols = hist[L], COL[L]
+        teams = {a: S["teams"][a] for a in S["teams"] if S["n"].get(a, 0) >= (3 if L == "NFL" else 8)}
+        al = {t: {pos: [round(x / S["n"][t], 3) for x in v] for pos, v in S["al"].get(t, {}).items() if pos not in ("PH", "PR")} for t in teams}
+        mean = {}
+        for pos in {q for a in al.values() for q in a}:
+            v = [a[pos] for a in al.values() if pos in a]
+            if len(v) >= .7 * len(al):
+                mean[pos] = [sum(c) / len(v) for c in zip(*v)]
+        P = [p for p in build_players(L, S) if p["t"] in teams]
+        # How much each stat swings from game to game, compared with its average
+        phi = {}
+        for key, (_, kind, w, _, _) in MARKETS[L].items():
+            vec = [w.get(c, 0) for c in cols[kind]]
+            r = []
+            for p in P:
+                if p["k"] == kind and len(p["g"]) >= 8:
+                    x = [dot(vec, g[4:]) for g in p["g"][:20]]
+                    m = sum(x) / len(x)
+                    if m > .3:
+                        r.append(sum((q - m) ** 2 for q in x) / (len(x) - 1) / m)
+            phi[key] = round(sorted(r)[len(r) // 2], 3) if r else 1.2
+        pen = {}
+        if L == "NHL":
+            for t in teams:
+                a = S["pen"].get(t, [0, 0])
+                pen[t] = [round(a[0] / S["n"][t], 2), round(a[1] / S["n"][t], 2)]  # penalties taken and drawn a game, near enough per 60
+            toi = {i: x["s"][1] for i, x in S["p"].items()}
+            for p in P:
+                if p["k"] == "S":
+                    p["d"] = round(60 * S.get("drawn", {}).get(p["id"], 0) / toi[p["id"]], 2)
+        leagues[L] = dict(year=S["year"], teams=teams, al=al, phi=phi, pen=pen, cols=cols, set=SET[L], games=len(S["ids"]), p=P)
+        # Next game of each team
+        nxt = {}
+        for g in games:
+            if g["sport"] == L and g["state"] == "pre":
+                for t, o in ((g["home"], g["away"]), (g["away"], g["home"])):
+                    nxt.setdefault(t, (g, o))
+        who = collections.defaultdict(list)
+        for i, p in enumerate(P):
+            who[clean(p["n"])].append(i)
+
+        def find(name, teams_on=None):
+            c = [i for i in who.get(clean(name), []) if P[i]["t"] in nxt and (not teams_on or P[i]["t"] in teams_on)]
+            return c[0] if c else None
+
+        # Kalshi's price at every strike, by player and stat
+        steps = collections.defaultdict(dict)
+        for r in props:
+            if r["sport"] == L and r["ask"] - r["bid"] <= 10:
+                i = find(r["player"])
+                kind = MARKETS[L][r["stat"]][1]
+                if i is not None and P[i]["k"] != kind:
+                    i = next((q for q in who[clean(r["player"])] if P[q]["k"] == kind), None)
+                g = i is not None and nxt.get(P[i]["t"])
+                if g and same_game(g[0], r["ev"]):
+                    steps[i, r["stat"]][r["line"]] = (r["bid"] + r["ask"]) / 200
+        board = collections.defaultdict(list)
+        for r in pp:
+            i = find(r["player"]) if r["sport"] == L else None
+            if i is not None:
+                board[i, r["stat"]].append((r["line"], r["kind"]))
+        for i, key in sorted(set(steps) | set(board)):
+            p = P[i]
+            g, opp = nxt[p["t"]]
+            lad = [[a, round(b, 4)] for a, b in sorted(steps.get((i, key), {}).items())]
+            vec = [MARKETS[L][key][2].get(c, 0) for c in cols[p["k"]]]
+            m = dot(vec, matchup(L, p["l"], al.get(opp, {}).get(p["p"]), mean.get(p["p"])))
+            give = {t: dot(vec, a[p["p"]]) for t, a in al.items() if p["p"] in a}
+            rank = 1 + sum(v > give[opp] + 1e-9 for v in give.values()) if opp in give else None  # 1st gives up the most
+            for line, kind in board.get((i, key)) or [(min(lad, key=lambda s: abs(s[1] - .5))[0], None)]:
+                fair, exact = ladder_at(lad, line)
+                basis = "Kalshi" if fair else "model"
+                fair = fair or model_chance(L, p, key, phi[key], m, line)
+                side, c = ("Over", fair) if fair >= .5 else ("Under", 1 - fair)
+                flag = "power" if c >= POWER else "flex" if c >= FLEX else None
+                # Discounted and boosted PrizePicks lines pay differently, so the standard break-evens do not fit them.
+                # Without PrizePicks, only a Kalshi line close enough to even to be a standard PrizePicks line counts.
+                if (inj[L].get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve") or (kind != "standard" if kind else c > .65):
+                    flag = None
+                lines.append(dict(sport=L, p=i, stat=key, line=line, game=g["id"], src="PrizePicks" if kind else "Kalshi", kind=kind, basis=basis, exact=exact, side=side,
+                                  chance=round(c, 4), odds=odds_of(c), proj=round(m, 1), rank=rank, of=len(give), flag=flag, steps=lad))
+                if flag:
+                    flags[flag].append(dict(sport=L, pick=f"{p['n']} {side} {line:g} {MARKETS[L][key][0]}", chance=round(c, 4), proj=round(m, 1), rank=rank, line_from="PrizePicks" if kind else "Kalshi, check PrizePicks has it", chance_from=basis, game=g["id"]))
+        # Fantasy: a safe starter facing one of the ten or so teams that give up the most to the position
+        level = {}
+        pts = {i: dot(FANTASY[L][p["k"]], p["a"]) for i, p in enumerate(P)}
+        for grp, n in STARTERS[L].items():
+            v = sorted((pts[i] for i, p in enumerate(P) if group(L, p["p"]) == grp), reverse=True)
+            if v:
+                level[grp] = v[min(n, len(v)) - 1]
+        for i, p in enumerate(P):
+            w = FANTASY[L][p["k"]]
+            if p["t"] not in nxt or p["p"] not in mean or (inj[L].get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve"):
+                continue
+            g, opp = nxt[p["t"]]
+            st = g.get(("home" if g["home"] == p["t"] else "away") + "Starter")
+            if p["k"] == "G" and st and clean(st[0]) != clean(p["n"]) or opp not in al or p["p"] not in al[opp]:
+                continue
+            m = dot(w, matchup(L, p["l"], al[opp][p["p"]], mean[p["p"]]))
+            rank = 1 + sum(dot(w, a[p["p"]]) > dot(w, al[opp][p["p"]]) + 1e-9 for a in al.values() if p["p"] in a)
+            if m >= level.get(group(L, p["p"]), 1e9) and rank <= len(al) / 3:
+                flags["smash"].append(dict(sport=L, p=i, name=p["n"], pos=p["p"], team=p["t"], opp=opp, points=round(m, 1), rank=rank, of=len(al), game=g["id"]))
+    for g in games:  # Kalshi against the sportsbook, both as the home team's chance
+        k = {w["team"]: (w["bid"], w["ask"]) for w in wins if w["sport"] == g["sport"] and same_game(g, w["ev"])}
+        q = [k.get(KTEAM[g["sport"]].get(g[s], g[s])) for s in ("home", "away")]
+        if any(q):  # [bid, ask] in cents for the home team, then the away team
+            g["kalshi"] = q
+        ml = [implied(x) for x in (g.get("odds") or {}).get("ml") or [None, None]]
+        if all(ml):
+            g["fair"] = round(ml[0] / sum(ml), 4)
+    days = sorted({r[0] for l in leagues.values() for p in l["p"] for r in p["g"][:20]})
+    at = {d: i for i, d in enumerate(days)}
+    for L, l in leagues.items():
+        for p in l["p"]:
+            p["g"] = [[at[r[0]]] + r[1:] for r in p["g"][:5 if L == "MLB" else 20]]
+    flags["power"].sort(key=lambda r: -r["chance"])
+    flags["flex"].sort(key=lambda r: -r["chance"])
+    flags["smash"].sort(key=lambda r: -r["points"])
+    markets = {L: {k: dict(label=m[0], kind=m[1], v=[m[2].get(c, 0) for c in COL[L][m[1]]], names=m[3]) for k, m in M.items()} for L, M in MARKETS.items()}
+    return dict(v=1, days=days, markets=markets, leagues=leagues, games=games, inj=inj, lines=lines, flags=flags, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
+
+
+if __name__ == "__main__":
+    main()
