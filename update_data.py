@@ -338,8 +338,9 @@ def add_player(S, L, pid, name, team, pos, kind, row):
     for k in ("s", "x") if L != "NFL" and partial(L, kind, pos, row) else ("s",):  # s: the whole season, x: its partial games
         s = p.get(k) or [0] * (len(row) - 2)  # games, usage, then every stat
         p[k] = [round(a + b, 1) for a, b in zip(s, [1] + row[3:])]
-    if len(p["g"]) > 45:  # nothing older changes a projection
-        p["g"] = p["g"][-45:]
+    most = 45 if L == "MLB" else 90  # nothing older changes a projection, but a whole season is kept for head-to-head
+    if len(p["g"]) > most:
+        p["g"] = p["g"][-most:]
 
 
 def add_allowed(S, opp, pos, vec):
@@ -539,7 +540,7 @@ def rosters(L, hist, soon):
     """Every player's team today, from ESPN's team rosters, checked against the league's own site for hockey and baseball. A box score only
     knows the team a player was on that night, so trades and signings show up here first. Read every two hours when games are close."""
     old, S = hist.setdefault("rosters", {}).get(L), hist[L]
-    if old and (NOW - when(old["at"])).total_seconds() < (2 if soon else 24) * 3600 - 300:
+    if old and "ids" in old and (NOW - when(old["at"])).total_seconds() < (2 if soon else 24) * 3600 - 300:
         return old, False
     teams, on, names = [t["team"] for t in espn(f"{LEAGUE[L]}/teams?limit=40")["sports"][0]["leagues"][0]["teams"]], {}, collections.defaultdict(set)
     known = {team_key(n): t for t, n in S["teams"].items()}  # ESPN's team list and its box scores do not always use the same code (UTAH, UTA)
@@ -553,6 +554,7 @@ def rosters(L, hist, soon):
                     names[t["abbreviation"]].add(clean(a.get("displayName") or a["fullName"]))
         if len(names) < .9 * len(teams):
             raise ValueError(f"only {len(names)} of {len(teams)} rosters came back")
+        web = {}  # mlb.com's own number for each player, for their past seasons
         league, code = collections.defaultdict(set), {team_key(t["displayName"]): t["abbreviation"] for t in teams}
         try:
             if L == "NHL":
@@ -565,6 +567,7 @@ def rosters(L, hist, soon):
                 for t, j in zip(ids, ex.map(lambda t: get(f"https://statsapi.mlb.com/api/v1/teams/{t}/roster?rosterType=40Man"), ids)):
                     for p in j.get("roster", []):
                         league[clean(p["person"]["fullName"])].add(ids[t])
+                        web[clean(p["person"]["fullName"]) + "|" + str(ids[t])] = p["person"]["id"]
         except (OSError, ValueError, KeyError) as e:
             print("skipped the", L, "league site's rosters:", type(e).__name__)
     odd = []
@@ -576,8 +579,19 @@ def rosters(L, hist, soon):
                 odd.append(f"{p['n']} {on[i]} to {min(t)}")
             on[i] = min(t)
             names[on[i]].add(n)
-    hist["rosters"][L] = dict(at=stamp(), on=on, names={t: sorted(v) for t, v in names.items()}, odd=odd, both=bool(league))
+    hist["rosters"][L] = dict(at=stamp(), on=on, names={t: sorted(v) for t, v in names.items()}, odd=odd, both=bool(league), web=web, ids={t["id"]: t["abbreviation"] for t in teams})
     return hist["rosters"][L], True
+
+
+def read_snaps(year):
+    out = {}
+    for x in csv.DictReader(io.StringIO(get(f"https://github.com/nflverse/nflverse-data/releases/download/snap_counts/snap_counts_{year}.csv", raw=True))):
+        if x["position"] in ("QB", "RB", "FB", "HB", "WR", "TE") and x["game_type"] == "REG":
+            d = x["pfr_game_id"][:8]
+            out[f"{clean(x['player'])}|{d[:4]}-{d[4:6]}-{d[6:]}"] = float(x["offense_pct"] or 0)
+    if not out:
+        raise ValueError("empty file")
+    return out
 
 
 def snap_counts(hist):
@@ -585,15 +599,131 @@ def snap_counts(hist):
     old = hist.get("snaps")
     if old and old["year"] == season_of("NFL") and (NOW - when(old["at"])).total_seconds() < 12 * 3600:
         return old
-    year, out = season_of("NFL"), {}
-    for x in csv.DictReader(io.StringIO(get(f"https://github.com/nflverse/nflverse-data/releases/download/snap_counts/snap_counts_{year}.csv", raw=True))):
-        if x["position"] in ("QB", "RB", "FB", "HB", "WR", "TE") and x["game_type"] == "REG":
-            d = x["pfr_game_id"][:8]
-            out[f"{clean(x['player'])}|{d[:4]}-{d[4:6]}-{d[6:]}"] = float(x["offense_pct"] or 0)
-    if not out:
-        raise ValueError("empty file")
+    year = season_of("NFL")
+    out = read_snaps(year)
     hist["snaps"] = dict(at=stamp(), year=year, v=out)
     return hist["snaps"]
+
+
+MEETINGS = 10                     # how many head-to-head games are kept
+AGED = {0: 1, 1: .6, 2: .35}      # what a meeting counts for in the projection, by how many seasons ago it was
+LOGS = "https://site.web.api.espn.com/apis/common/v3/sports/"
+
+
+def mlb_log(who, year, code):
+    """One baseball player's season from mlb.com, as rows like the ones add_game makes: {kind: [row]}, with the season on the end."""
+    out = {"S": [], "G": []}
+    j = get(f"https://statsapi.mlb.com/api/v1/people/{who}?hydrate=stats(group=%5Bhitting,pitching%5D,type=%5BgameLog%5D,season={year})")
+    for part in j["people"][0].get("stats", []):
+        for x in part["splits"]:
+            v, opp = x["stat"], code.get(team_key(x["opponent"]["name"]))
+            if x.get("gameType") != "R" or not opp:
+                continue
+            n = lambda *k: [num(v.get(q)) for q in k]
+            head = [x["date"], int(not x["isHome"]), opp]
+            if part["group"]["displayName"] == "hitting":
+                if v.get("plateAppearances"):
+                    out["S"].append(head + n("plateAppearances", "atBats", "hits", "runs", "homeRuns", "rbi", "stolenBases", "baseOnBalls", "strikeOuts", "totalBases", "doubles", "triples"))
+            else:
+                ip = str(v.get("inningsPitched") or "0").split(".")
+                outs, st, er = 3 * num(ip[0]) + (num(ip[1]) if len(ip) > 1 else 0), int(num(v.get("gamesStarted")) > 0), num(v.get("earnedRuns"))
+                out["G"].append(head + [round(outs / 3, 1), outs, num(v.get("hits")), er] + n("baseOnBalls", "strikeOuts", "wins", "losses", "saves") + [st, int(st and outs >= 18 and er <= 3)])
+    return out
+
+
+def past_meetings(hist, games, first=(), limit=240):
+    """Games against the next opponent in the two seasons before this one (baseball: this one too, because its log here is short). ESPN's player
+    logs say which games those were, for any team the player was on, and the box scores give every stat this page uses. Baseball comes from
+    mlb.com. No credits. Each player and opponent is read once and kept until the game is over, so most runs ask for nothing."""
+    H, t0 = hist.setdefault("h2h", {}), time.time()
+    soon, todo, keep = {}, [], set()
+    for g in sorted((g for g in games if g["state"] == "pre"), key=lambda g: g["start"]):
+        for t, o in ((g["home"], g["away"]), (g["away"], g["home"])):
+            soon.setdefault((g["sport"], t), (o, g["start"]))
+    for L in LEAGUE:
+        S, R = hist[L], hist.get("rosters", {}).get(L) or {}
+        for i, p in S["p"].items():
+            pid, t = i.lstrip("pkd"), R.get("on", {}).get(i.lstrip("pkd"), None if R else p["t"])
+            if (L, t) in soon and p["s"][0] >= 3:
+                tag = f"{L}|{pid}|{soon[L, t][0]}"
+                if tag not in keep:
+                    keep.add(tag)
+                    if tag not in H or L == "MLB" and H[tag]["d"] != NOW.date().isoformat():  # a baseball series adds a meeting a day
+                        todo.append((clean(p["n"]) not in first, soon[L, t][1], tag, L, pid, t, soon[L, t][0], p["n"]))
+    for k in [k for k, v in H.items() if k not in keep and (NOW.date() - dt.date.fromisoformat(v["d"])).days > 2]:
+        del H[k]
+    todo.sort()
+    boxes, bad, done, snaps = {}, 0, 0, {}
+
+    def logs(x):
+        _, _, _, L, pid, t, opp, name = x
+        R, year = hist.get("rosters", {}).get(L) or {}, hist[L]["year"]
+        try:
+            if L == "MLB":
+                who = (R.get("web") or {}).get(f"{clean(name)}|{t}")
+                code = {team_key(n): c for c, n in hist[L]["teams"].items()}
+                got = [(mlb_log(who, year - k, code), k) for k in (0, 1, 2)] if who else []
+                return {q: [row + [k] for v, k in got for row in v[q] if row[2] == opp] for q in ("S", "G")}
+            found = []
+            for k in (1, 2):
+                try:
+                    j = get(f"{LOGS}{LEAGUE[L]}/athletes/{pid}/gamelog?season={year - k + (L in ('NBA', 'NHL'))}", tries=2)
+                except urllib.error.HTTPError as e:
+                    if e.code == 404:  # not in the league that year
+                        continue
+                    raise
+                E = j.get("events") or {}
+                for part in j.get("seasonTypes") or []:
+                    if "Regular" in part.get("displayName", ""):
+                        found += [(e["eventId"], k) for c in part["categories"] for e in c.get("events") or [] if e["eventId"] in E and (R.get("ids") or {}).get(E[e["eventId"]]["opponent"]["id"], E[e["eventId"]]["opponent"].get("abbreviation")) == opp]
+            return sorted(set(found))
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            return None
+
+    def box(x):
+        L, i, k = x
+        try:
+            j, scratch = espn(f"{LEAGUE[L]}/summary?event={i}"), blank(L, 0)
+            scratch["pos"] = hist[L].get("pos", {})
+            add_game(L, scratch, j)
+            return {q: v["g"][0] for q, v in scratch["p"].items()}
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            return None
+
+    with ThreadPoolExecutor(10) as ex:
+        for n in range(0, len(todo), 150):
+            if time.time() - t0 > limit:
+                break
+            batch = todo[n:n + 150]
+            got = list(ex.map(logs, batch))
+            need = sorted({(x[3], i, k) for x, v in zip(batch, got) if isinstance(v, list) for i, k in v} - set(boxes))
+            boxes.update(zip(need, ex.map(box, need)))
+            for x, v in zip(batch, got):
+                _, _, tag, L, pid, t, opp, name = x
+                if v is None or isinstance(v, list) and any(boxes.get((L, i, k)) is None for i, k in v):
+                    bad += 1  # not kept, so the next run asks again
+                    continue
+                if isinstance(v, list):
+                    rows = collections.defaultdict(list)
+                    for i, k in v:
+                        if L == "NFL" and k not in snaps:
+                            try:
+                                snaps[k] = read_snaps(hist[L]["year"] - k)
+                            except (OSError, ValueError, KeyError):
+                                snaps[k] = {}
+                        for pre in ("", "k", "d", "p"):
+                            row = boxes[L, i, k].get(pre + pid)
+                            if row:
+                                kind = {"": "S", "k": "K", "d": "D", "p": "G"}[pre] if L != "NHL" else "S" if len(row) - 4 == len(COL[L]["S"]) else "G"
+                                rows[kind].append([*row[:2], opp, *row[3:], k])
+                    v = rows
+                out = {}
+                for kind, rows in v.items():
+                    pos = max(hist[L]["p"].get({"K": "k", "D": "d"}.get(kind, "") + pid, {}).get("c", {"": 1}).items(), key=lambda q: q[1])[0]
+                    out[kind] = [row + [int(partial(L, kind, pos, row[:-1], snaps.get(row[-1], {}).get(f"{clean(name)}|{row[0]}")))] for row in sorted(rows, key=lambda q: q[0], reverse=True)]
+                H[tag] = {"d": NOW.date().isoformat(), **{k: v for k, v in out.items() if v}}
+                done += 1
+    return done, len(todo) - done, bad, len(boxes)
 
 
 def season(L, hist):
@@ -1112,7 +1242,8 @@ def build_players(L, S, wanted=(), snaps=None):
         # Partial games. A player who is mostly on for short spells is simply used that way, so nothing is left out for them
         cut = [i for i, x in enumerate(G) if partial(L, p["k"], pos, x, (snaps or {}).get(f"{clean(p['n'])}|{x[0]}"))]
         off = [len(cut)] + [sum(c) for c in zip(*(G[i][3:] for i in cut))] if L == "NFL" and cut else (p.get("x") if L != "NFL" else None) or [0] * len(s)
-        if off[0] * 2 > n or n - off[0] < 3:
+        short = off[0] * 2 > n or n - off[0] < 3
+        if short:
             cut, off = [], [0] * len(s)
         full, s = n - off[0], [a - b for a, b in zip(s, off)]
         few = n < need or p["s"][1] / n < use
@@ -1123,7 +1254,7 @@ def build_players(L, S, wanted=(), snaps=None):
             x = (S.get("tot") or {}).get(clean(p["n"]) + "|" + clean(S["teams"].get(p["t"])))
             if x and x[2]:
                 avg[5], avg[8] = x[0] / x[2], x[1] / x[2]
-        out.append(dict(id=pid.lstrip("pkd"), n=p["n"], t=p["t"], p=pos, k=p["k"], c=n, full=full, u=round(s[1] / full, 1), a=avg, g=G, cut=[i for i in cut if i < 20], kept=[x for i, x in enumerate(G) if i not in set(cut)], **({"few": 1} if few else {})))  # few: listed only because someone prices a prop on them
+        out.append(dict(id=pid.lstrip("pkd"), n=p["n"], t=p["t"], p=pos, k=p["k"], c=n, short=short, full=full, u=round(s[1] / full, 1), a=avg, g=G, cut=[i for i in cut if i < 20], cut_all=set(cut), kept=[x for i, x in enumerate(G) if i not in set(cut)], **({"few": 1} if few else {})))  # few: listed only because someone prices a prop on them
     by = collections.defaultdict(list)
     for p in out:
         if "few" not in p:
@@ -1316,9 +1447,14 @@ def model_projection(L, E, p, g, team, opp, rival=None, script=()):
         elif L == "MLB":
             env[j] = 1 + (E["park"].get(g["home"], 1) - 1) * PARK.get(k, 0)
     # This opponent, and home or away. Both are pulled toward the baseline, so a few games can't carry them
-    met, side = [x for x in G if x[2] == opp], [x for x in G if bool(x[1]) == away]
-    pull = lambda rows, k: [(sum(x[4 + j] for x in rows) + k * base[j]) / (len(rows) + k) for j in range(n)]
-    h2h, ha = pull(met, 4) if len(met) >= 2 else None, pull(side, 6)
+    # Meetings go back three seasons. An older one counts for less, and is moved to today's minutes, because roles change
+    met, side = p["met"] if "met" in p else [[*x, 0] for x in G if x[2] == opp], [x for x in G if bool(x[1]) == away]
+    ha = [(sum(x[4 + j] for x in side) + 6 * base[j]) / (len(side) + 6) for j in range(n)]
+    h2h = None
+    if len(met) >= 2:
+        w8 = [AGED.get(x[4 + n], .35) for x in met]
+        fit = [within(mins / max(1, x[3]), .5, 2) if use and x[4 + n] else 1 for x in met]
+        h2h = [(sum(w * f * x[4 + j] for w, f, x in zip(w8, fit, met)) + 4 * base[j]) / (sum(w8) + 4) for j in range(n)]
     split = [(a + b) / 2 for a, b in zip(h2h, ha)] if h2h else ha
     out = {"base": base, "def": [a * b for a, b in zip(base, against)], "env": [a * b for a, b in zip(base, env)], "split": split}
     total = [sum(FACTOR[q] * out[q][j] for q in FACTOR) for j in range(n)]
@@ -1566,6 +1702,14 @@ def main():
         note("NFL snap counts", True, f"{len(snap_counts(hist)['v'])} games by quarterbacks, backs and receivers, from nflverse")
     except Exception as e:
         note("NFL snap counts", False, f"{type(e).__name__}: {e}. " + ("Using the last file" if hist.get("snaps") else "Short receiver games stay in"))
+    try:  # players somebody prices a prop on come first
+        first = {clean(r[1]) for x in (hist.get("odds") or {}).get("parlay", {}).values() for r in x.get("rows", [])} | {clean(r["player"]) for r in (hist.get("kalshi") or {}).get("props", [])}
+        new, waiting, bad, asked = past_meetings(hist, games, first)
+        note("Head-to-head", not bad, f"{len(hist['h2h'])} players' past meetings, {new} new" + (f", {asked} old box scores read" if asked else "") + (f". {waiting} more on the next run" if waiting else ""))
+    except Exception as e:  # nothing here may stop the page
+        hist.setdefault("h2h", {})
+        note("Head-to-head", False, f"{type(e).__name__}: {e}. Using the meetings already saved")
+    write("history.json", hist)
     active = [L for L in LEAGUE if any(g["sport"] == L and g["state"] == "pre" for g in games)]
     # 3. Kalshi
     props, wins, failed, asked = kalshi(games)
@@ -1838,7 +1982,9 @@ def build(hist, sp, games, inj, props, wins):
                 if r[4] in ahead and r[4] in {g["id"] for g, _ in nxt.values()}:
                     # A prop for a player who is on another team today, or on none, is never given this game's opponent or spread
                     at_ = {P[q]["t"] for q in who.get(clean(r[1]), [])}
-                    if at_ or clean(r[1]) in away_from:
+                    if at_ & set(ahead[r[4]]):  # the right player, but a prop we keep no log for, such as a goalie's fantasy score
+                        lost["props"][f"{MARKETS[L][r[2]][0]} ({'goalie' if L == 'NHL' else 'other position'})"] += 1
+                    elif at_ or clean(r[1]) in away_from:
                         lost["teams"].add(f"{r[1]}: priced for {' at '.join(reversed(ahead[r[4]]))}, on {', '.join(sorted(at_)) or 'no roster'}")
                     else:
                         lost["names"].add(r[1])
@@ -1862,11 +2008,16 @@ def build(hist, sp, games, inj, props, wins):
             if p["t"] in nxt:
                 g, opp = nxt[p["t"]]
                 st = starter(g, opp) if L == "MLB" else None
+                # Head to head: this season's log, then the seasons before it
+                old = (hist.get("h2h", {}).get(f"{L}|{p['id']}|{opp}") or {}).get(p["k"], [])
+                now = [] if L == "MLB" and old else [[*x, 0, int(i in p["cut_all"])] for i, x in enumerate(p["g"]) if x[2] == opp]
+                p["met"] = [x[:-1] for x in now + old if p["short"] or not x[-1]][:MEETINGS]
                 script = game_script(L, p, g["home"] != p["t"], lines_of(g, odds["main"]), role.get(p["id"]))
                 if script:
                     p["sc"] = script
                 x = model_projection(L, E, p, g, p["t"], opp, script=script, rival=next((q for q in P if st and q["k"] == "G" and q["t"] == opp and clean(q["n"]) == clean(st[0])), None))
                 p["x"] = [[round(v, 3) for v in x[k]] if x[k] else 0 for k in ("total", "base", "def", "env", "side", "h2h")]
+                p["h"] = p["met"]
                 p["met"] = x["met"]
 
         def projection(i, key):
@@ -2037,13 +2188,14 @@ def build(hist, sp, games, inj, props, wins):
             grade_game(g, hist[g["sport"]], hist.get("splits", {}).get("games", {}).get(g["id"]), out[g["sport"]])
     for k in [k for k in snap if k not in seen]:
         del snap[k]
-    days = sorted({r[0] for l in leagues.values() for p in l["p"] for r in p["g"][:20]})
+    days = sorted({r[0] for l in leagues.values() for p in l["p"] for r in p["g"][:20] + p.get("h", [])})
     at = {d: i for i, d in enumerate(days)}
     for L, l in leagues.items():
         for p in l["p"]:
             keep = 20 if L != "MLB" or "x" in p else 5
             p["g"], p["cut"] = [[at[r[0]]] + r[1:] for r in p["g"][:keep]], [i for i in p["cut"] if i < keep]
-            for k in ("f", "kept") + (() if p["cut"] else ("cut",)):
+            p["h"] = [[at[x[0]]] + x[1:-1] for x in p.get("h", [])]
+            for k in ("f", "kept", "cut_all", "short") + (() if p["h"] else ("h",)) + (() if p["cut"] else ("cut",)):
                 del p[k]
     flags["power"].sort(key=lambda r: -r["chance"])
     flags["flex"].sort(key=lambda r: -r["chance"])
