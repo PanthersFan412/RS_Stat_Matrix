@@ -1621,7 +1621,54 @@ def no_vig(o, u):
 # ---------------------------------------------------------------- graded results
 LOG_FILE = os.path.join(HERE, "picks_log.json")
 KEEP_DAYS = 60  # older graded picks are folded into the records, so the file stays small enough to load on a phone
-GROUPS = {"overall": lambda p: True, "rating_7_plus": lambda p: p["rating"] >= 7, "floor_clear": lambda p: "Floor Clear" in p["qualifiers"], "smash_spot": lambda p: "Smash Spot" in p["qualifiers"]}
+TIERS = {"smash_spot": "Smash Spot", "core_play": "Core Play", "floor_clear": "Floor Clear", "good_lean": "Good Lean"}
+GROUPS = {"overall": lambda p: True, **{k: lambda p, name=name: p["tier"] == name for k, name in TIERS.items()}}
+
+
+RULES = 2                             # goes up when the tier rules change, so the picks already logged are sorted again
+SMASH_CHANCE, SMASH_RATING = .545, 8.5  # a Smash Spot needs one of these
+BLOWOUT = {"NBA": 13.5, "NFL": 14}      # starters may sit late, so no over is a Smash Spot at a spread this big
+
+
+def tier_of(rating, clear):
+    """The tier of a play that has nothing to do with a Smash Spot."""
+    return "Core Play" if rating >= 8 or rating >= 7.5 and clear else "Floor Clear" if clear else "Good Lean" if rating >= 7 else None
+
+
+def moved_tier(rating, clear):
+    """Where an over goes when it could have been a Smash Spot but is not the player's one."""
+    return "Core Play" if rating >= 7.5 else "Good Lean" if rating >= 7 else "Floor Clear" if clear else None
+
+
+def assign_tiers(plays):
+    """Sets every play's tier. An over can be a Smash Spot when the player is in one or it is rated 9.0 or more. It then needs a fair chance of
+    54.5% or a rating of 8.5, and each player gets one a game: the over with the best fair chance. A play that fits no tier gets None."""
+    could = collections.defaultdict(list)
+    for x in plays:
+        tags, rating = x.get("qualifiers") or x.get("tags") or [], x["rating"] or 0
+        x["tier"] = tier_of(rating, "Floor Clear" in tags)
+        if x["side"] == "Over" and ("Smash Spot" in tags or rating >= 9):
+            could[x["league"], x["game_id"], x["player_id"]].append(x)
+            x["tier"] = moved_tier(rating, "Floor Clear" in tags)
+    for mine in could.values():
+        fit = [x for x in mine if x["chance"] >= SMASH_CHANCE or (x["rating"] or 0) >= SMASH_RATING]
+        if fit:
+            best = max(fit, key=lambda x: (x["chance"], x["rating"] or 0, x["prop_type"]))
+            best["tier"] = "Core Play" if abs(best.get("spread") or 0) >= BLOWOUT.get(best["league"], 1e9) else "Smash Spot"
+    return plays
+
+
+def sort_old_picks(log):
+    """Sorts picks logged under older tier rules by today's. Before tiers, a Smash Spot was noted on one prop, so it is first copied to the player's other overs in that game."""
+    if log.get("rules") == RULES:
+        return
+    key = lambda p: (p["league"], p["game_id"], p["player_id"])
+    spots = {key(p) for p in log["picks"] if "Smash Spot" in p["qualifiers"]}
+    for p in log["picks"]:
+        if p["side"] == "Over" and key(p) in spots and "Smash Spot" not in p["qualifiers"]:
+            p["qualifiers"].append("Smash Spot")
+    assign_tiers(log["picks"])
+    log["rules"] = RULES
 
 
 def load_log():
@@ -1630,15 +1677,16 @@ def load_log():
             log = json.load(h)  # an unreadable log raises here, so it is never replaced by an empty one
         if not isinstance(log.get("picks"), list):
             raise ValueError("picks_log.json has no list of picks")
+        sort_old_picks(log)
         return log
-    return {"summary": {}, "picks": []}
+    return {"rules": RULES, "summary": {}, "picks": []}
 
 
 def save_log(log):
     """One pick a line, so a change is easy to read on GitHub."""
     row = lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":"))
     with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as h:
-        h.write('{"summary":' + row(log["summary"]) + ',\n"archive":' + row(log.get("archive", {})) + ',\n"picks":[\n' + ",\n".join(map(row, log["picks"])) + "\n]}\n")
+        h.write('{"rules":' + row(log["rules"]) + ',\n"summary":' + row(log["summary"]) + ',\n"archive":' + row(log.get("archive", {})) + ',\n"picks":[\n' + ",\n".join(map(row, log["picks"])) + "\n]}\n")
     os.replace(LOG_FILE + ".tmp", LOG_FILE)
 
 
@@ -1655,7 +1703,7 @@ def grade_over(past, met, line, rank, of):
 
 
 def headline(L, p):
-    """The prop a Smash Spot is graded on. The spot is about fantasy points, so that comes first, then the position's main stat."""
+    """The prop that carries a Smash Spot even when nothing else about it qualifies. The spot is about fantasy points, so that comes first, then the position's main stat."""
     if p["k"] == "G":
         return ["sv"] if L == "NHL" else ["k"]
     return ["fs", {"NBA": "pts", "NHL": "sog", "MLB": "h", "NFL": {"QB": "py", "RB": "ry"}.get(p["p"], "recy")}[L]]
@@ -1663,8 +1711,9 @@ def headline(L, p):
 
 def props_to_log(rated, smash):
     """Turns the board's rated lines into the shape lock_qualifying_picks reads. The rating is for the over, so an under has none.
-    An over and an under on one prop are separate picks. A Smash Spot belongs to a player, so it goes on one of that player's props."""
-    spot = {}
+    An over and an under on one prop are separate picks. A Smash Spot belongs to a player, so it goes on every over of theirs that
+    qualifies anyway, plus their headline prop. There is no limit on props per player."""
+    spot, hot = {}, {(x["sport"], x["p"], x["game"]) for x in smash}
     for x in smash:
         have = [r for r in rated if r["league"] == x["sport"] and r["p"] == x["p"] and r["game_id"] == x["game"]]
         one = next((r for k in headline(x["sport"], have[0]["player"]) for r in have if r["prop_type"] == k), None) if have else None
@@ -1672,11 +1721,11 @@ def props_to_log(rated, smash):
             spot[id(one)] = True
     out = []
     for r in rated:
-        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status")}
-        for side, clear, rating, smashed in (("Over", r["low"] > r["line"], r["rating"], id(r) in spot), ("Under", r["high"] < r["line"], None, False)):
+        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status", "spread", "m")}
+        for side, clear, rating, smashed in (("Over", r["low"] > r["line"], r["rating"], id(r) in spot or (r["league"], r["p"], r["game_id"]) in hot and (r["low"] > r["line"] or (r["rating"] or 0) >= 7)), ("Under", r["high"] < r["line"], None, False)):
             tags = ["Floor Clear"] * clear + ["Smash Spot"] * smashed
             out.append(dict(base, side=side, rating=rating, tags=tags, chance=round(r["over"] if side == "Over" else 1 - r["over"], 4)))
-    return out
+    return assign_tiers(out)
 
 
 def qualifies_for_log(play):
@@ -1689,19 +1738,26 @@ def lock_qualifying_picks(current_props):
     """Adds qualifying plays to picks_log.json. The line and rating follow the board until the game starts, then stay as they are.
     A pick that stops qualifying before the start is kept as it last qualified, so a bad one can't quietly disappear."""
     log, now = load_log(), stamp()
-    have, new = {p["pick_id"]: p for p in log["picks"]}, 0
+    have, new, seen = {p["pick_id"]: p for p in log["picks"]}, 0, {}
     for x in current_props:
         why = qualifies_for_log(x)
-        if not why or x["game_status"] != "pre":
+        if not x["tier"] or x["game_status"] != "pre":
             continue
         i = f"{x['league']}_{x['game_id']}_{x['player_id']}_{x['prop_type']}" + ("_under" if x["side"] == "Under" else "")
-        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, updated_at=now)
+        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, tier=x["tier"], spread=x["spread"], updated_at=now)
         if i not in have:
             have[i] = dict(pick_id=i, league=x["league"], game_id=str(x["game_id"]), player_id=str(x["player_id"]), player_name=x["player_name"], prop_type=x["prop_type"], prop=x["prop"], side=x["side"],
                            actual=None, dnp=False, grade="PENDING", locked_at=now, **live)
             new += 1
         elif have[i]["grade"] == "PENDING":
             have[i].update(live)
+        seen[i] = have[i]
+    # A pick that has dropped off the board gives up its Smash Spot once another of the player's props holds it
+    key = lambda p: (p["league"], p["game_id"], p["player_id"])
+    taken = {key(p) for p in seen.values() if p["tier"] == "Smash Spot"}
+    for i, p in have.items():
+        if i not in seen and p["grade"] == "PENDING" and p["tier"] == "Smash Spot" and key(p) in taken:
+            p["tier"] = moved_tier(p["rating"], "Floor Clear" in p["qualifiers"])
     log["picks"] = list(have.values())
     save_log(log)
     return new
@@ -2262,7 +2318,7 @@ def build(hist, sp, games, inj, props, wins):
                 if gone or net == "bench" or abs(f - .5) > (.15 if app == "Kalshi" else .25):
                     continue
                 sp_rank = ((sp or {}).get("t", {}).get(key, {}).get(opp, {}).get(p["p"]) or [None, None])[1] if L == "NHL" else None  # the page ranks NHL skaters with Shot Propz's tables
-                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, p=i, player={"k": p["k"], "p": p["p"]},
+                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]},
                                   game_status="pre" if g["state"] == "pre" and when(g["start"]) > dt.datetime.now(dt.timezone.utc) else "live", over=f, low=m - se, high=m + se,
                                   rating=grade_over([dot(vec, x[4:]) for x in p["g"][:20]], [dot(vec, x[4:]) for x in p["h"]], line, sp_rank or rank, 32 if sp_rank else len(give))))
             for app, line, at, only, tag in rows:
@@ -2340,6 +2396,9 @@ def build(hist, sp, games, inj, props, wins):
             rank = 1 + sum(dot(w, a[p["p"]]) > dot(w, al[opp][p["p"]]) + 1e-9 for a in al.values() if p["p"] in a)
             if m >= level.get(group(L, p["p"]), 1e9) and rank <= len(al) / 3:
                 flags["smash"].append(dict(sport=L, p=i, name=p["n"], pos=p["p"], team=p["t"], opp=opp, points=round(m, 1), rank=rank, of=len(al), game=g["id"]))
+    for x in props_to_log(rated, flags["smash"]):  # the same tiers on the board as in the results log: [tier, side, line, rating, where the line is from]
+        if x["game_status"] == "pre" and x["tier"]:
+            mkts[x["m"]].setdefault("tier", []).append([x["tier"], x["side"], x["line"], x["rating"], x["line_from"]])
     out = {L: missing(L, leagues[L]["p"], inj[L]) for L in LEAGUE}
     for g in games:  # Kalshi against the sportsbook, both as the home team's chance
         mine = [w for w in wins if w["sport"] == g["sport"] and same_game(g, w["ev"])]
