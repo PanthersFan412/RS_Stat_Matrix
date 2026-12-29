@@ -1618,6 +1618,174 @@ def no_vig(o, u):
     return implied(o) / (implied(o) + implied(u))
 
 
+# ---------------------------------------------------------------- graded results
+LOG_FILE = os.path.join(HERE, "picks_log.json")
+KEEP_DAYS = 60  # older graded picks are folded into the records, so the file stays small enough to load on a phone
+GROUPS = {"overall": lambda p: True, "rating_7_plus": lambda p: p["rating"] >= 7, "floor_clear": lambda p: "Floor Clear" in p["qualifiers"], "smash_spot": lambda p: "Smash Spot" in p["qualifiers"]}
+
+
+def load_log():
+    if os.path.exists(LOG_FILE):
+        with open(LOG_FILE, encoding="utf-8") as h:
+            log = json.load(h)  # an unreadable log raises here, so it is never replaced by an empty one
+        if not isinstance(log.get("picks"), list):
+            raise ValueError("picks_log.json has no list of picks")
+        return log
+    return {"summary": {}, "picks": []}
+
+
+def save_log(log):
+    """One pick a line, so a change is easy to read on GitHub."""
+    row = lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+    with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as h:
+        h.write('{"summary":' + row(log["summary"]) + ',\n"archive":' + row(log.get("archive", {})) + ',\n"picks":[\n' + ",\n".join(map(row, log["picks"])) + "\n]}\n")
+    os.replace(LOG_FILE + ".tmp", LOG_FILE)
+
+
+def grade_over(past, met, line, rank, of):
+    """The page's 1 to 10 rating for an over: last 10 games 45%, matchup 35%, head to head 20%. The same sum as gradeOver in the page."""
+    def part(v, w):
+        return ((sum(x > line for x in v) + sum(x == line for x in v) / 2 + 2) / (len(v) + 4), w) if v else None
+    ps = [part(past[:10], .45), part(met, .2), (1 - (rank - 1) / (of - 1), .35) if rank and of > 1 else None]
+    if len(past[:10]) < 5:
+        return None
+    ps = [x for x in ps if x]
+    x = sum(a * w for a, w in ps) / sum(w for _, w in ps)
+    return math.floor((1 + 9 * min(1, max(0, (x - .2) / .6))) * 10 + .5) / 10
+
+
+def headline(L, p):
+    """The prop a Smash Spot is graded on. The spot is about fantasy points, so that comes first, then the position's main stat."""
+    if p["k"] == "G":
+        return ["sv"] if L == "NHL" else ["k"]
+    return ["fs", {"NBA": "pts", "NHL": "sog", "MLB": "h", "NFL": {"QB": "py", "RB": "ry"}.get(p["p"], "recy")}[L]]
+
+
+def props_to_log(rated, smash):
+    """Turns the board's rated lines into the shape lock_qualifying_picks reads. The rating is for the over, so an under has none.
+    An over and an under on one prop are separate picks. A Smash Spot belongs to a player, so it goes on one of that player's props."""
+    spot = {}
+    for x in smash:
+        have = [r for r in rated if r["league"] == x["sport"] and r["p"] == x["p"] and r["game_id"] == x["game"]]
+        one = next((r for k in headline(x["sport"], have[0]["player"]) for r in have if r["prop_type"] == k), None) if have else None
+        if one:
+            spot[id(one)] = True
+    out = []
+    for r in rated:
+        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status")}
+        for side, clear, rating, smashed in (("Over", r["low"] > r["line"], r["rating"], id(r) in spot), ("Under", r["high"] < r["line"], None, False)):
+            tags = ["Floor Clear"] * clear + ["Smash Spot"] * smashed
+            out.append(dict(base, side=side, rating=rating, tags=tags, chance=round(r["over"] if side == "Over" else 1 - r["over"], 4)))
+    return out
+
+
+def qualifies_for_log(play):
+    """The reasons a play is logged: rated 7.0 or more, a Floor Clear, or a Smash Spot."""
+    rating, tags = float(play.get("rating") or 0), " ".join(play.get("tags", [])).lower()
+    return [f"Rating {rating:.1f}/10"] * (rating >= 7) + ["Floor Clear"] * ("floor clear" in tags) + ["Smash Spot"] * ("smash spot" in tags)
+
+
+def lock_qualifying_picks(current_props):
+    """Adds qualifying plays to picks_log.json. The line and rating follow the board until the game starts, then stay as they are.
+    A pick that stops qualifying before the start is kept as it last qualified, so a bad one can't quietly disappear."""
+    log, now = load_log(), stamp()
+    have, new = {p["pick_id"]: p for p in log["picks"]}, 0
+    for x in current_props:
+        why = qualifies_for_log(x)
+        if not why or x["game_status"] != "pre":
+            continue
+        i = f"{x['league']}_{x['game_id']}_{x['player_id']}_{x['prop_type']}" + ("_under" if x["side"] == "Under" else "")
+        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, updated_at=now)
+        if i not in have:
+            have[i] = dict(pick_id=i, league=x["league"], game_id=str(x["game_id"]), player_id=str(x["player_id"]), player_name=x["player_name"], prop_type=x["prop_type"], prop=x["prop"], side=x["side"],
+                           actual=None, dnp=False, grade="PENDING", locked_at=now, **live)
+            new += 1
+        elif have[i]["grade"] == "PENDING":
+            have[i].update(live)
+    log["picks"] = list(have.values())
+    save_log(log)
+    return new
+
+
+def final_stats(L, game_id, hist):
+    """Every player's line from a finished game's ESPN box score, read the same way as the season logs. None while the game is not over."""
+    j = espn(f"{LEAGUE[L]}/summary?event={game_id}")
+    c = j["header"]["competitions"][0]
+    kind = c["status"]["type"]
+    if kind.get("name") in ("STATUS_POSTPONED", "STATUS_CANCELED"):
+        return {"off": True}
+    if not kind.get("completed"):
+        return None
+    box = blank(L, 0)
+    box["pos"] = hist[L].get("pos", {})
+    if not add_game(L, box, j) or not box["p"]:
+        return None  # final, but the box score is not up yet
+    return {"day": us_day(c["date"]), "p": {(i.lstrip("pkd"), p["k"]): p["g"][0] for i, p in box["p"].items()}}
+
+
+def result_of(pick, game, snaps):
+    """What the player did: a number, "DNP", or None when it can't be known yet."""
+    L, (_, kind, weights, *_) = pick["league"], MARKETS[pick["league"]][pick["prop_type"]]
+    if game.get("off"):
+        return "DNP"
+    row = game["p"].get((pick["player_id"], kind))
+    if row and (row[3] or L not in ("NBA", "NHL")):
+        return round(dot([weights.get(c, 0) for c in COL[L][kind]], row[4:]), 2)
+    if L == "NFL" and kind == "S":
+        # ESPN leaves out a receiver who played and was never thrown to. The snap counts, out a day or so later, tell that from not playing
+        if any(k.endswith("|" + game["day"]) for k in snaps):
+            return 0 if snaps.get(f"{clean(pick['player_name'])}|{game['day']}") else "DNP"
+        if (NOW.date() - dt.date.fromisoformat(game["day"])).days < 4:
+            return None
+    return "DNP"
+
+
+def tally(picks, old=None):
+    old = old or {}
+    n = {k: old.get(k, 0) + sum(p["grade"] == g for p in picks) for k, g in (("wins", "WIN"), ("losses", "LOSS"), ("pushes", "PUSH"), ("voids", "VOID"))}
+    done = [p["chance"] for p in picks if p["grade"] in ("WIN", "LOSS")]
+    n["chances"] = round(old.get("chances", 0) + sum(done), 4)
+    total = n["wins"] + n["losses"]
+    return dict(n, win_pct=round(n["wins"] / total * 100, 1) if total else 0.0, expected_pct=round(n["chances"] / total * 100, 1) if total else 0.0)  # expected: what our fair chances said before the games
+
+
+def grade_pending_picks(hist):
+    """Grades picks whose games are over, then adds up the records. Returns how many were graded and how many games could not be read."""
+    log = load_log()
+    snaps = (hist.get("snaps") or {}).get("v") or {}
+    due = sorted({(p["league"], p["game_id"]) for p in log["picks"] if p["grade"] == "PENDING" and p["date"] <= us_day(stamp())})
+
+    def read(x):
+        try:
+            return final_stats(*x, hist)
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            return "bad"
+
+    with ThreadPoolExecutor(8) as ex:
+        games = dict(zip(due, ex.map(read, due)))
+    n = 0
+    for p in log["picks"]:
+        game = games.get((p["league"], p["game_id"])) if p["grade"] == "PENDING" else None
+        got = result_of(p, game, snaps) if isinstance(game, dict) else None
+        if got is None:
+            continue
+        n += 1
+        if got == "DNP":
+            p.update(dnp=True, actual=None, grade="VOID")
+        else:
+            p.update(actual=got, grade="PUSH" if got == p["line"] else "WIN" if (got > p["line"]) == (p["side"] == "Over") else "LOSS")
+    first = (NOW.date() - dt.timedelta(KEEP_DAYS)).isoformat()
+    old = [p for p in log["picks"] if p["date"] < first and p["grade"] != "PENDING"]
+    if old:
+        log["archive"] = {k: tally([p for p in old if f(p)], log.get("archive", {}).get(k)) for k, f in GROUPS.items()}
+        gone = {p["pick_id"] for p in old}
+        log["picks"] = [p for p in log["picks"] if p["pick_id"] not in gone]
+    log["picks"].sort(key=lambda p: (p["date"], p["rating"], p["pick_id"]), reverse=True)
+    log["summary"] = {**{k: tally([p for p in log["picks"] if f(p)], log.get("archive", {}).get(k)) for k, f in GROUPS.items()}, "updated_at": stamp()}
+    save_log(log)
+    return n, sum(g == "bad" for g in games.values())
+
+
 def main():
     t0 = time.time()
     path = lambda f: os.path.join(HERE, f)
@@ -1734,6 +1902,14 @@ def main():
         note("Action Network", False, f"{e if isinstance(e, ApiError) else type(e).__name__}. Grades leave out the money split")
     # 6. Match everything
     data = build(hist, sp, games, inj, props, wins)
+    # 7. Log the picks that qualify and grade the ones whose games are over
+    rated = data.pop("rated")
+    try:
+        new = lock_qualifying_picks(props_to_log(rated, data["flags"]["smash"]))
+        done, bad = grade_pending_picks(hist)
+        note("Graded results", not bad, f"{new} new picks, {done} graded" + (f". {bad} games could not be read, trying again next run" if bad else ""))
+    except Exception as e:  # nothing here may stop the page
+        note("Graded results", False, f"{type(e).__name__}: {e}. The log was left as it was")
     data.update(last_updated=stamp(), seconds=round(time.time() - t0), status=status, mlb_next=mlb_next, kalshi_at=kat, credits={k: {q: v.get(q) for q in ("left", "at", "allow", "spent")} for k, v in hist.get("credits", {}).items()}, forced=FORCE,
                 paid_at={"parlay": {L: x.get("at") for L, x in hist["odds"]["parlay"].items()}, "main": {L: x["at"] for L, x in hist["odds"]["main"].items()}})
     write("history.json", hist)
@@ -1870,7 +2046,7 @@ def missing(L, P, inj):
 
 
 def build(hist, sp, games, inj, props, wins):
-    leagues, lines, mkts, extras = {}, [], [], []
+    leagues, lines, mkts, extras, rated = {}, [], [], [], []
     flags = {"power": [], "flex": [], "value": [], "goblin": [], "demon": [], "smash": []}
     odds, snap, t_now = hist["odds"], hist.setdefault("snap", {}), round(NOW.timestamp() / 60)
     young = lambda at: at and (NOW - when(at)).total_seconds() < BOOK_AGE
@@ -2080,6 +2256,15 @@ def build(hist, sp, games, inj, props, wins):
             if not rows and now_line[0] is not None and M["k"]:
                 rows = [("Kalshi", now_line[0], None, None, None)]
             rows += [("PrizePicks", *x, k) for k, q in (("G", low), ("D", high)) for x in q]
+            # One standard line for each prop goes to the results log. Goblins and demons are left out, because they win more or less often by design
+            for app, line, at, only, tag in rows[:1] if not rows or rows[0][4] not in ("G", "D") else ():
+                f = (fair_over(M, line, phi[key], skip=app) or [model_at(L, p, key, phi[key], m, line, M)])[0]
+                if gone or net == "bench" or abs(f - .5) > (.15 if app == "Kalshi" else .25):
+                    continue
+                sp_rank = ((sp or {}).get("t", {}).get(key, {}).get(opp, {}).get(p["p"]) or [None, None])[1] if L == "NHL" else None  # the page ranks NHL skaters with Shot Propz's tables
+                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, p=i, player={"k": p["k"], "p": p["p"]},
+                                  game_status="pre" if g["state"] == "pre" and when(g["start"]) > dt.datetime.now(dt.timezone.utc) else "live", over=f, low=m - se, high=m + se,
+                                  rating=grade_over([dot(vec, x[4:]) for x in p["g"][:20]], [dot(vec, x[4:]) for x in p["h"]], line, sp_rank or rank, 32 if sp_rank else len(give))))
             for app, line, at, only, tag in rows:
                 got = fair_over(M, line, phi[key], skip=app)
                 if not got and app == "FanDuel":
@@ -2204,7 +2389,7 @@ def build(hist, sp, games, inj, props, wins):
         flags[k].sort(key=lambda r: -r["chance"])
     flags["smash"].sort(key=lambda r: -r["points"])
     markets = {L: {k: dict(label=m[0], kind=m[1], own=k in OWN[L], v=[m[2].get(c, 0) for c in COL[L][m[1]]], names=m[3]) for k, m in M.items()} for L, M in MARKETS.items()}
-    return dict(v=4, missed=missed, splits_at=hist.get("splits", {}).get("at"), days=days, markets=markets, leagues=leagues, games=games, inj=inj, mkts=mkts, lines=lines, extras=[x[3] for x in extras], flags=flags, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
+    return dict(v=4, missed=missed, splits_at=hist.get("splits", {}).get("at"), days=days, markets=markets, leagues=leagues, games=games, inj=inj, mkts=mkts, lines=lines, extras=[x[3] for x in extras], flags=flags, rated=rated, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
 
 
 if __name__ == "__main__":
