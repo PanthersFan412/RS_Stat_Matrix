@@ -877,6 +877,19 @@ def injuries(L):
     return out
 
 
+# ESPN's words for a player who will not play (Injured Reserve, 10-Day-IL, Suspension and so on) and for one who might not. The page has the same two.
+IS_OUT = re.compile(r"\bout\b|doubtful|injured reserve|\bir\b|\bil\b|injured list|suspen|bereavement|paternity|physically unable|non-football", re.I)
+IS_GTD = re.compile(r"questionable|day-to-day|game.time|\bgtd\b", re.I)
+
+
+def health(inj, p, teams):
+    """"out", "gtd" or None. The team has to match too, so a namesake's injury is not his."""
+    i = inj.get(clean(p["n"]))
+    if not i or i[3] and i[3] != teams.get(p["t"]):
+        return None
+    return "out" if IS_OUT.search(i[0] or "") else "gtd" if IS_GTD.search(i[0] or "") else None
+
+
 def kalshi(games):
     """Yes bid and ask, in cents, for every open player prop and game winner."""
     props, wins = [], []
@@ -1349,7 +1362,7 @@ def roles(L, P, gone):
     """The players a game script moves most, by team: NBA starters, NHL top-six forwards and first power-play defensemen. Injured players are passed over."""
     out, by = {}, collections.defaultdict(list)
     for p in P:
-        if p["k"] == "S" and "few" not in p and clean(p["n"]) not in gone:
+        if p["k"] == "S" and "few" not in p and p["id"] not in gone:
             by[p["t"]].append(p)
     if L == "NBA":
         for v in by.values():
@@ -1360,6 +1373,92 @@ def roles(L, P, gone):
             out.update({p["id"]: "top6" for p in sorted((p for p in v if p["p"] != "D"), key=lambda p: -p["u"])[:6]})
             out.update({p["id"]: "pp1" for p in sorted((p for p in v if p["p"] == "D"), key=lambda p: -p["a"][pp])[:1] if p["a"][pp] >= 1.5})
     return out
+
+
+# ---------------------------------------------------------------- games without a key teammate
+MISSED = 3       # games without the teammate before the projection may move
+MOST = .10       # and the most it may move
+VOLUME_WORD = {"NBA": "minutes", "NHL": "minutes of ice time", "NFL": "passes, targets and carries", "MLB": "plate appearances"}
+
+
+def names(v):
+    v = list(v)
+    return ", ".join(v[:-1]) + " and " + v[-1] if len(v) > 1 else v[0]
+
+
+def key_players(L, P, S):
+    """Positions in P of the players whose absence changes a team: NBA 24+ minutes, NHL 17+ minutes, the first NFL quarterback, back, receiver
+    and tight end, and MLB everyday hitters in their team's top four by OPS or RBI."""
+    by, out = collections.defaultdict(list), collections.defaultdict(list)
+    for i, p in enumerate(P):
+        if p["k"] == "S":
+            by[p["t"]].append(i)
+    c = COL[L]["S"].index
+    for t, v in by.items():
+        if L in ("NBA", "NHL"):
+            out[t] = [i for i in v if P[i]["u"] >= (24 if L == "NBA" else 17)]
+        elif L == "NFL":
+            for pos, stat in (("QB", "att"), ("RB", "car"), ("WR", "tgt"), ("TE", "tgt")):
+                q = [i for i in v if P[i]["p"] == pos and P[i]["a"][c(stat)] >= 2]
+                out[t] += sorted(q, key=lambda i: -P[i]["a"][c(stat)])[:1]
+        else:
+            q = [i for i in v if P[i]["u"] >= 3 and P[i]["c"] >= S["n"].get(t, 0) / 2]
+            ops = lambda i: (lambda a: (a[c("h")] + a[c("bb")]) / max(.1, a[c("ab")] + a[c("bb")]) + a[c("tb")] / max(.1, a[c("ab")]))(P[i]["a"])
+            out[t] = sorted({*sorted(q, key=lambda i: -ops(i))[:4], *sorted(q, key=lambda i: -P[i]["a"][c("rbi")] * P[i]["c"])[:4]})
+        out[t].sort(key=lambda i: -P[i]["u"])
+    return out
+
+
+def without(L, P, S, is_out):
+    """{player: his games without each key teammate who is out tonight}, from the season logs already read. A game counts when the team played,
+    the teammate had joined it and has no line in the box score. Partial games are left out on both sides."""
+    votes = collections.defaultdict(collections.Counter)  # which team played the game behind each log row, by whose players have it
+    for p in P:
+        if p["k"] == "S":
+            for x in p["g"]:
+                votes[x[0], x[2], x[1]][p["t"]] += 1
+    team = {g: v.most_common(1)[0][0] for g, v in votes.items()}
+    played, keys, out = collections.defaultdict(set), key_players(L, P, S), {}
+    for g, t in team.items():
+        played[t].add(g)
+    for t, star in keys.items():
+        gone = [k for k in star if is_out(P[k], k)][:4]
+        if not gone:
+            continue
+        on, off = {}, {}
+        for k in gone:
+            mine = {(x[0], x[2], x[1]) for x in P[k]["g"]}
+            here = sorted(g[0] for g in mine & played[t])
+            if not here:
+                continue  # he has not played for this team, so there is nothing to compare
+            since = here[0] if mine - played[t] or len(P[k]["g"]) >= (45 if L == "MLB" else 90) else ""
+            on[k] = {(x[0], x[2], x[1]) for i, x in enumerate(P[k]["g"]) if i not in P[k]["cut_all"]} & played[t]
+            off[k] = {g for g in played[t] - mine if g[0] >= since}
+        for i, p in enumerate(P):
+            if p["t"] != t or p["k"] != "S" or not on:
+                continue
+            groups = [[k] for k in on if k != i]
+            if len(groups) > 1:
+                groups.insert(0, [k for k in on if k != i])  # all of them out together is the closest thing to tonight
+            for q in groups:
+                a = [x for x in p["kept"] if all((x[0], x[2], x[1]) in off[k] for k in q)]
+                b = [x for x in p["kept"] if all((x[0], x[2], x[1]) in on[k] for k in q)]
+                if a:
+                    mean = lambda v: [sum(c) / len(v) for c in zip(*(x[3:] for x in v))] if v else None
+                    out.setdefault(i, []).append(dict(k=q, g=len(a), w=mean(a), o=mean(b), og=len(b)))
+    return out
+
+
+def teammate_move(L, p, splits):
+    """[percent, the split behind it] or None: his usual volume moved half of the way to what he does without the teammate, 10% at most."""
+    x = next((x for x in splits if x["g"] >= MISSED), None)
+    if not x or "few" in p:
+        return None
+    use = lambda v: sum(q[3] for q in v) / max(1, len(v))
+    usual = WINDOW["season"] * p["u"] + WINDOW["l10"] * use(p["kept"][:10]) + WINDOW["l5"] * use(p["kept"][:5])
+    if usual <= 0:
+        return None
+    return [round(within(.5 * (x["w"][0] / usual - 1), -MOST, MOST) * 100, 1), x]
 
 
 def game_script(L, p, away, line, role):
@@ -1463,7 +1562,7 @@ def model_projection(L, E, p, g, team, opp, rival=None, script=()):
     split = [(a + b) / 2 for a, b in zip(h2h, ha)] if h2h else ha
     out = {"base": base, "def": [a * b for a, b in zip(base, against)], "env": [a * b for a, b in zip(base, env)], "split": split}
     total = [sum(FACTOR[q] * out[q][j] for q in FACTOR) for j in range(n)]
-    for _, pct, stats, _ in script:
+    for _, pct, stats, *_ in script:
         total = [x * (1 + pct / 100) if k in stats else x for x, k in zip(total, c)]
     return dict(out, h2h=h2h, side=ha, met=len(met), total=total)
 
@@ -1647,7 +1746,7 @@ def moved_tier(rating, clear):
 
 def assign_tiers(plays):
     """Sets every play's tier. An over can be a Smash Spot when the player is in one or it is rated 9.0 or more. It then needs a fair chance of
-    54.5% or a rating of 8.5, and each player gets one a game: the over with the best fair chance. A play that fits no tier gets None."""
+    54.5% or a rating of 8.5, and each player gets one a game: the over with the best fair chance. A questionable player gets a Core Play instead. A play that fits no tier gets None."""
     could = collections.defaultdict(list)
     for x in plays:
         tags, rating = x.get("qualifiers") or x.get("tags") or [], x["rating"] or 0
@@ -1659,7 +1758,7 @@ def assign_tiers(plays):
         fit = [x for x in mine if x["chance"] >= SMASH_CHANCE or (x["rating"] or 0) >= SMASH_RATING]
         if fit:
             best = max(fit, key=lambda x: (x["chance"], x["rating"] or 0, x["prop_type"]))
-            best["tier"] = "Core Play" if abs(best.get("spread") or 0) >= BLOWOUT.get(best["league"], 1e9) else "Smash Spot"
+            best["tier"] = "Core Play" if best.get("gtd") or abs(best.get("spread") or 0) >= BLOWOUT.get(best["league"], 1e9) else "Smash Spot"
     return plays
 
 
@@ -1726,7 +1825,7 @@ def props_to_log(rated, smash):
             spot[id(one)] = True
     out = []
     for r in rated:
-        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status", "spread", "m")}
+        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status", "spread", "gtd", "m")}
         for side, clear, rating, smashed in (("Over", r["low"] > r["line"], r["rating"], id(r) in spot or (r["league"], r["p"], r["game_id"]) in hot and (r["low"] > r["line"] or (r["rating"] or 0) >= 7)), ("Under", r["high"] < r["line"], None, False)):
             tags = ["Floor Clear"] * clear + ["Smash Spot"] * smashed
             out.append(dict(base, side=side, rating=rating, tags=tags, chance=round(r["over"] if side == "Over" else 1 - r["over"], 4)))
@@ -1749,7 +1848,7 @@ def lock_qualifying_picks(current_props):
         if not x["tier"] or x["game_status"] != "pre":
             continue
         i = f"{x['league']}_{x['game_id']}_{x['player_id']}_{x['prop_type']}" + ("_under" if x["side"] == "Under" else "")
-        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, tier=x["tier"], spread=x["spread"], updated_at=now)
+        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, tier=x["tier"], spread=x["spread"], gtd=x["gtd"], updated_at=now)
         if i not in have:
             have[i] = dict(pick_id=i, league=x["league"], game_id=str(x["game_id"]), player_id=str(x["player_id"]), player_name=x["player_name"], prop_type=x["prop_type"], prop=x["prop"], side=x["side"],
                            actual=None, dnp=False, grade="PENDING", locked_at=now, **live)
@@ -2096,12 +2195,12 @@ def grade_game(g, S, split, out):
                                 sharp=(one if d > 0 else two) if sp and abs(d) >= 10 else None, parts=[[n, round(WEIGHT[n] * parts[n][0] * up), parts[n][1]] if n in parts else [n, None, "no data"] for n in WEIGHT])
 
 
-def missing(L, P, inj):
+def missing(L, P, inj, teams):
     """Share of each team's usual production that is out: only players who were still playing in the last three weeks."""
     top, cut, team = {"NFL": 10, "NBA": 9, "NHL": 18, "MLB": 10}[L], (NOW - dt.timedelta(21)).date().isoformat(), collections.defaultdict(list)
     for p in P:
         if p["k"] == "S":
-            off = (inj.get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve") and p["g"] and p["g"][0][0] >= cut
+            off = health(inj, p, teams) == "out" and p["g"] and p["g"][0][0] >= cut
             team[p["t"]].append((max(0, dot(FANTASY[L]["S"], p["a"])), off))
     return {t: min(1, sum(x for x, off in v if off) / max(.1, sum(sorted((x for x, _ in v), reverse=True)[:top]))) for t, v in team.items()}
 
@@ -2175,7 +2274,9 @@ def build(hist, sp, games, inj, props, wins):
             who[clean(p["n"])].append(i)
 
         E = surroundings(L, S, P, al, mean, sp)
-        role = roles(L, P, {n for n, x in inj[L].items() if x[0] in ("Out", "Doubtful", "Injured Reserve")})
+        state = {i: health(inj[L], p, S["teams"]) for i, p in enumerate(P)}
+        role = roles(L, P, {p["id"] for i, p in enumerate(P) if state[i] == "out"})
+        lost_with = without(L, P, S, lambda p, k: state[k] == "out")
         starter = lambda g, t: g.get(("home" if g["home"] == t else "away") + "Starter")
         lost = {"names": set(), "teams": set(), "props": collections.Counter()}
 
@@ -2241,6 +2342,7 @@ def build(hist, sp, games, inj, props, wins):
                 if not old or at > old[4] or at == old[4] and abs(p - .5) < abs(old[1] - .5):  # the main line is the one nearest to even
                     books[i, r[2]][r[0]] = [r[3], p, r[5], r[6], at]
         # Every player with a game ahead: the parts of the projection, each as a line of stats
+        ix = {(p["id"], p["k"]): i for i, p in enumerate(P)}
         for p in P:
             if p["t"] in nxt:
                 g, opp = nxt[p["t"]]
@@ -2250,6 +2352,12 @@ def build(hist, sp, games, inj, props, wins):
                 now = [] if L == "MLB" and old else [[*x, 0, int(i in p["cut_all"])] for i, x in enumerate(p["g"]) if x[2] == opp]
                 p["met"] = [x[:-1] for x in now + old if p["short"] or not x[-1]][:MEETINGS]
                 script = game_script(L, p, g["home"] != p["t"], lines_of(g, odds["main"]), role.get(p["id"]))
+                split = lost_with.get(ix[p["id"], p["k"]], [])
+                if split:
+                    move = teammate_move(L, p, split)
+                    p["wo"] = [dict(n=names(P[k]["n"] for k in x["k"]), g=x["g"], og=x["og"], w=[round(v, 2) for v in x["w"]], o=x["o"] and [round(v, 2) for v in x["o"]], **({"on": 1} if move and move[1] is x else {})) for x in split]
+                    if move and move[0]:
+                        script = script + [[f"Teammate out {move[0]:+g}%", move[0], [c for c in cols["S"] if c != "pm"], f"{names(P[k]['n'] for k in move[1]['k'])} out: {move[1]['w'][0]:.1f} {VOLUME_WORD[L]} in {move[1]['g']} games without, counted at half weight and capped at 10%", 1]]
                 if script:
                     p["sc"] = script
                 x = model_projection(L, E, p, g, p["t"], opp, script=script, rival=next((q for q in P if st and q["k"] == "G" and q["t"] == opp and clean(q["n"]) == clean(st[0])), None))
@@ -2306,7 +2414,7 @@ def build(hist, sp, games, inj, props, wins):
             m = projection(i, key)
             give = {t: dot(vec, a[p["p"]]) for t, a in al.items() if p["p"] in a}
             rank = 1 + sum(v > give[opp] + 1e-9 for v in give.values()) if opp in give else None  # 1st gives up the most
-            gone = (inj[L].get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve")
+            gone = state[i] == "out"
             st = starter(g, p["t"]) if L == "NHL" and p["k"] == "G" else None  # saves only count if this goalie starts
             net = None if L != "NHL" or p["k"] != "G" else "wait" if not st else "bench" if clean(st[0]) != clean(p["n"]) else "yes" if st[1].lower().startswith("confirm") else "wait"
             se = margin_of_error(L, p, key, phi[key], m)
@@ -2323,7 +2431,7 @@ def build(hist, sp, games, inj, props, wins):
                 if gone or net == "bench" or abs(f - .5) > (.15 if app == "Kalshi" else .25):
                     continue
                 sp_rank = ((sp or {}).get("t", {}).get(key, {}).get(opp, {}).get(p["p"]) or [None, None])[1] if L == "NHL" else None  # the page ranks NHL skaters with Shot Propz's tables
-                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]},
+                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], gtd=state[i] == "gtd", m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]},
                                   game_status="pre" if g["state"] == "pre" and when(g["start"]) > dt.datetime.now(dt.timezone.utc) else "live", over=f, low=m - se, high=m + se,
                                   rating=grade_over([dot(vec, x[4:]) for x in p["g"][:20]], [dot(vec, x[4:]) for x in p["h"]], line, sp_rank or rank, 32 if sp_rank else len(give))))
             for app, line, at, only, tag in rows:
@@ -2370,9 +2478,15 @@ def build(hist, sp, games, inj, props, wins):
         for x in [x for x in extras if x[0] == L and len(x) == 3]:
             _, at, (_, name, label, line, gid, only, key) = x
             extras.remove(x)
+            here = next((q for q in games if q["id"] == gid), {})
+            status = [i[0] or "" for i in (inj[L].get(clean(n)) for n in name.split(" + ")) if i and (not i[3] or i[3] in (S["teams"].get(here.get("home")), S["teams"].get(here.get("away"))))]
+            if any(map(IS_OUT.search, status)):
+                continue
             e = dict(sport=L, who=name, label=label, line=line, game=gid, at=at, only=only)
+            if any(map(IS_GTD.search, status)):
+                e["gtd"] = 1
             two = [find(n, MARKETS[L][key][1], gid) for n in name.split(" + ")] if key else []
-            if len(two) == 2 and None not in two and not any((inj[L].get(clean(P[i]["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve") for i in two):
+            if len(two) == 2 and None not in two and not any(state[i] == "out" for i in two):
                 ms = [projection(i, key) for i in two]
                 f = log_chance(sum(ms), sum(spread(L, P[i], key, phi[key], m) for i, m in zip(two, ms)), line)
                 side, c = ("Over", f) if f >= .5 else ("Under", 1 - f)
@@ -2391,7 +2505,7 @@ def build(hist, sp, games, inj, props, wins):
                 level[grp] = v[min(n, len(v)) - 1]
         for i, p in enumerate(P):
             w = FANTASY[L][p["k"]]
-            if p["t"] not in nxt or p["p"] not in mean or (inj[L].get(clean(p["n"])) or [""])[0] in ("Out", "Doubtful", "Injured Reserve"):
+            if p["t"] not in nxt or p["p"] not in mean or state[i] == "out":
                 continue
             g, opp = nxt[p["t"]]
             st = g.get(("home" if g["home"] == p["t"] else "away") + "Starter")
@@ -2404,7 +2518,7 @@ def build(hist, sp, games, inj, props, wins):
     for x in props_to_log(rated, flags["smash"]):  # the same tiers on the board as in the results log: [tier, side, line, rating, where the line is from]
         if x["game_status"] == "pre" and x["tier"]:
             mkts[x["m"]].setdefault("tier", []).append([x["tier"], x["side"], x["line"], x["rating"], x["line_from"]])
-    out = {L: missing(L, leagues[L]["p"], inj[L]) for L in LEAGUE}
+    out = {L: missing(L, leagues[L]["p"], inj[L], leagues[L]["teams"]) for L in LEAGUE}
     for g in games:  # Kalshi against the sportsbook, both as the home team's chance
         mine = [w for w in wins if w["sport"] == g["sport"] and same_game(g, w["ev"])]
         k = {w["team"]: (w["bid"], w["ask"]) for w in mine if w.get("kind", "ml") == "ml"}
