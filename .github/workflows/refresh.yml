@@ -41,7 +41,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data.json history.json
+          git add data.json history.json picks_log.json
           if git diff --cached --quiet; then echo "Nothing changed"; exit 0; fi
           # Replace the last data commit instead of adding 96 a day, so the repository stays small
           if [ "$(git log -1 --pretty=%s)" = "Update data" ] && git rev-parse -q --verify HEAD^ >/dev/null; then
@@ -54,7 +54,7 @@ jobs:
  
       # A push made by a workflow does not rebuild GitHub Pages, so this publishes the site directly
       - name: Collect the site
-        run: mkdir _site && cp index.html data.json _site/
+        run: mkdir _site && cp index.html data.json picks_log.json _site/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
