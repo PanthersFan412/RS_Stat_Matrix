@@ -1348,14 +1348,74 @@ def surroundings(L, S, P, al, mean, sp=None):
 
 
 def lines_of(g, main):
-    """[home spread, total, home moneyline] the market has right now: Pinnacle or FanDuel when read in the last four hours, else ESPN's line."""
+    """[home spread, total, home moneyline, both moneylines] the market has right now: Pinnacle or FanDuel when read in the last four hours, else ESPN's line."""
     x = main.get(g["sport"]) or {}
     q = x.get("games", {}).get(g["id"], {}) if x.get("at") and (NOW - when(x["at"])).total_seconds() < BOOK_AGE else {}
     pick = lambda f: next((v for v in (f(o) for o in (q.get("pinnacle"), q.get("fanduel"), g.get("odds")) if o) if v is not None), None)
-    return [pick(lambda o: o.get("spread")), pick(lambda o: o.get("total")), pick(lambda o: (o.get("ml") or [None])[0])]
+    return [pick(lambda o: o.get("spread")), pick(lambda o: o.get("total")), pick(lambda o: (o.get("ml") or [None])[0]), pick(lambda o: o["ml"] if all(o.get("ml") or [None]) else None)]
 
 
 VOLUME = {"NBA": ["pts", "fg3", "fgm", "fga", "ftm", "fta", "reb", "ast", "stl", "blk", "tov", "fg3a", "oreb", "dreb"], "MLB": COL["MLB"]["S"]}
+
+
+TIRED = {"NBA": (0, [], 1.5, ["pts", "fg3", "fgm", "fga", "ftm", "fta", "fg3a", "ast"], "scoring, shots and assists"),
+         "NHL": (-2, ["g", "a", "ppp"], 2, ["sog"], "shots on goal")}  # second night in a row: the tired team's move and stats, then the opponent's. Minutes and ice time are left alone: this season they did not drop
+TRIM = {"NHL": ("toi",), "MLB": ("outs", "k", "h", "tb", "hrr")}  # overs that need a full game, so a heavy favorite in the game keeps them out of Smash Spot
+HEAVY = {"NHL": -200, "MLB": -210}
+KALSHI_HEAVY = {"NHL": 2 / 3}
+
+
+def played_days(L, P, games):
+    """{team: the days it played or plays}, from the season's game logs and the schedule. A log row belongs to the team most of its players are on, so a traded player can't add days to his new team."""
+    votes, out = collections.defaultdict(collections.Counter), collections.defaultdict(set)
+    for p in P:
+        for x in p["g"]:
+            votes[x[0], x[2], x[1]][p["t"]] += 1
+    for (day, _, _), v in votes.items():
+        out[v.most_common(1)[0][0]].add(day)
+    for g in games:
+        if g["sport"] == L and not re.search(r"postpon|cancel", g.get("detail") or "", re.I):
+            for s in ("home", "away"):
+                out[g[s]].add(us_day(g["start"]))
+    return out
+
+
+def back_to_back(g, days):
+    """[home, away]: whether each team also played the day before, in US dates."""
+    before = (dt.date.fromisoformat(us_day(g["start"])) - dt.timedelta(1)).isoformat()
+    return [before in days.get(g[s], ()) for s in ("home", "away")]
+
+
+def rest_script(L, p, me, opp):
+    """Small moves for an NHL skater on the second night in a row, and for a skater or an NBA player who faces such a team. Shaped like game_script."""
+    if L not in TIRED or p["k"] != "S":
+        return []
+    low, mine, up, theirs, word = TIRED[L]
+    return ([[f"B2B {low:g}%", low, mine, "second night in a row, so goals and assists are trimmed"]] if me and low else []) + (
+        [[f"Facing B2B +{up:g}%", up, theirs, f"the opponent played last night, so {word} go up"]] if opp else [])
+
+
+def home_kalshi(g, wins):
+    """Kalshi's [chance, bid, ask] of the home team winning, or None without prices on both teams."""
+    k = {w["team"]: (w["bid"], w["ask"]) for w in wins if w["sport"] == g["sport"] and w.get("kind", "ml") == "ml" and same_game(g, w["ev"])}
+    q = [k.get(KTEAM[g["sport"]].get(g[s], g[s])) for s in ("home", "away")]
+    return [round((q[0][0] + q[0][1] + 200 - q[1][0] - q[1][1]) / 400, 4), max(q[0][0], round(100 - q[1][1], 1)), min(q[0][1], round(100 - q[1][0], 1))] if all(q) else None
+
+
+def heavy_favorite(g, main, wins):
+    """[team, why] when one side is such a favorite that players may come off early, else None. Pinnacle's moneyline first, then FanDuel's, then ESPN's; for the NHL, Kalshi's chance counts too."""
+    L = g["sport"]
+    if L not in HEAVY:
+        return None
+    ml = lines_of(g, main)[3]
+    for i, s in enumerate(("home", "away")):
+        if ml and ml[i] is not None and ml[i] <= HEAVY[L]:
+            return [g[s], f"{ml[i]:g} on the moneyline"]
+    k = home_kalshi(g, wins) if L in KALSHI_HEAVY else None
+    for s, c in (("home", k[0]), ("away", 1 - k[0])) if k else ():
+        if c >= KALSHI_HEAVY[L] - 1e-9:
+            return [g[s], f"{c * 100:.0f}% to win on Kalshi"]
+    return None
 
 
 def roles(L, P, gone):
@@ -1463,7 +1523,7 @@ def teammate_move(L, p, splits):
 
 def game_script(L, p, away, line, role):
     """How the expected flow of the game moves this player: [[badge, percent, stats it moves, why]]. line comes from lines_of."""
-    spread, total, ml = line
+    spread, total, ml = line[:3]
     mine = None if spread is None else -spread if away else spread  # plus when this team is the underdog
     if L == "NFL" and p["k"] == "S" and mine is not None:
         if mine >= 4 and p["p"] in ("QB", "WR", "TE"):
@@ -1746,7 +1806,7 @@ def moved_tier(rating, clear):
 
 def assign_tiers(plays):
     """Sets every play's tier. An over can be a Smash Spot when the player is in one or it is rated 9.0 or more. It then needs a fair chance of
-    54.5% or a rating of 8.5, and each player gets one a game: the over with the best fair chance. A questionable player gets a Core Play instead. A play that fits no tier gets None."""
+    54.5% or a rating of 8.5, and each player gets one a game: the over with the best fair chance. A questionable player gets a Core Play instead, and so does an over that needs a full game (TRIM) in a game with a heavy favorite. A play that fits no tier gets None."""
     could = collections.defaultdict(list)
     for x in plays:
         tags, rating = x.get("qualifiers") or x.get("tags") or [], x["rating"] or 0
@@ -1758,7 +1818,7 @@ def assign_tiers(plays):
         fit = [x for x in mine if x["chance"] >= SMASH_CHANCE or (x["rating"] or 0) >= SMASH_RATING]
         if fit:
             best = max(fit, key=lambda x: (x["chance"], x["rating"] or 0, x["prop_type"]))
-            best["tier"] = "Core Play" if best.get("gtd") or abs(best.get("spread") or 0) >= BLOWOUT.get(best["league"], 1e9) else "Smash Spot"
+            best["tier"] = "Core Play" if best.get("gtd") or best.get("trim") or abs(best.get("spread") or 0) >= BLOWOUT.get(best["league"], 1e9) else "Smash Spot"
     return plays
 
 
@@ -1826,7 +1886,7 @@ def props_to_log(rated, smash):
             spot[id(one)] = True
     out = []
     for r in rated:
-        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status", "spread", "gtd", "m")}
+        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status", "spread", "gtd", "trim", "m")}
         for side, clear, rating, smashed in (("Over", r["low"] > r["line"], r["rating"], id(r) in spot or (r["league"], r["p"], r["game_id"]) in hot and (r["low"] > r["line"] or (r["rating"] or 0) >= 7)), ("Under", r["high"] < r["line"], None, False)):
             tags = ["Floor Clear"] * clear + ["Smash Spot"] * smashed
             out.append(dict(base, side=side, rating=rating, tags=tags, chance=round(r["over"] if side == "Over" else 1 - r["over"], 4)))
@@ -1849,7 +1909,7 @@ def lock_qualifying_picks(current_props):
         if not x["tier"] or x["game_status"] != "pre":
             continue
         i = f"{x['league']}_{x['game_id']}_{x['player_id']}_{x['prop_type']}" + ("_under" if x["side"] == "Under" else "")
-        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, tier=x["tier"], spread=x["spread"], gtd=x["gtd"], updated_at=now)
+        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, tier=x["tier"], spread=x["spread"], gtd=x["gtd"], trim=x["trim"], updated_at=now)
         if i not in have:
             have[i] = dict(pick_id=i, league=x["league"], game_id=str(x["game_id"]), player_id=str(x["player_id"]), player_name=x["player_name"], prop_type=x["prop_type"], prop=x["prop"], side=x["side"],
                            actual=None, dnp=False, grade="PENDING", locked_at=now, **live)
@@ -2455,6 +2515,10 @@ def build(hist, sp, games, inj, props, wins):
                     books[i, r[2]][r[0]] = [r[3], p, r[5], r[6], at]
         # Every player with a game ahead: the parts of the projection, each as a line of stats
         ix = {(p["id"], p["k"]): i for i, p in enumerate(P)}
+        days = played_days(L, P, games)
+        for g in games:
+            if g["sport"] == L and g["state"] == "pre":
+                g["b2b"], g["heavy"] = back_to_back(g, days) if L in TIRED else [False, False], heavy_favorite(g, odds["main"], wins)
         for p in P:
             if p["t"] in nxt:
                 g, opp = nxt[p["t"]]
@@ -2464,6 +2528,7 @@ def build(hist, sp, games, inj, props, wins):
                 now = [] if L == "MLB" and old else [[*x, 0, int(i in p["cut_all"])] for i, x in enumerate(p["g"]) if x[2] == opp]
                 p["met"] = [x[:-1] for x in now + old if p["short"] or not x[-1]][:MEETINGS]
                 script = game_script(L, p, g["home"] != p["t"], lines_of(g, odds["main"]), role.get(p["id"]))
+                script = script + rest_script(L, p, *g["b2b"][::1 if g["home"] == p["t"] else -1])
                 split = lost_with.get(ix[p["id"], p["k"]], [])
                 if split:
                     move = teammate_move(L, p, split)
@@ -2543,7 +2608,7 @@ def build(hist, sp, games, inj, props, wins):
                 if gone or net == "bench" or abs(f - .5) > (.15 if app == "Kalshi" else .25):
                     continue
                 sp_rank = ((sp or {}).get("t", {}).get(key, {}).get(opp, {}).get(p["p"]) or [None, None])[1] if L == "NHL" else None  # the page ranks NHL skaters with Shot Propz's tables
-                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], gtd=state[i] == "gtd", m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]},
+                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], gtd=state[i] == "gtd", trim=bool(g.get("heavy")) and key in TRIM[L], m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]},
                                   game_status="pre" if g["state"] == "pre" and when(g["start"]) > dt.datetime.now(dt.timezone.utc) else "live", over=f, low=m - se, high=m + se,
                                   rating=grade_over([dot(vec, x[4:]) for x in p["g"][:20]], [dot(vec, x[4:]) for x in p["h"]], line, sp_rank or rank, 32 if sp_rank else len(give))))
             for app, line, at, only, tag in rows:
@@ -2636,11 +2701,12 @@ def build(hist, sp, games, inj, props, wins):
         k = {w["team"]: (w["bid"], w["ask"]) for w in mine if w.get("kind", "ml") == "ml"}
         code = KTEAM[g["sport"]].get(g["home"], g["home"])
         q = [k.get(KTEAM[g["sport"]].get(g[s], g[s])) for s in ("home", "away")]
+        k = home_kalshi(g, mine)
         if any(q):  # [bid, ask] in cents for the home team, then the away team
             g["kalshi"] = q
         g["kal"] = {"spread": [], "total": []}  # [line, chance, bid, ask], as the home team covering and as the over
-        if all(q):
-            g["kal"]["ml"] = [round((q[0][0] + q[0][1] + 200 - q[1][0] - q[1][1]) / 400, 4), max(q[0][0], round(100 - q[1][1], 1)), min(q[0][1], round(100 - q[1][0], 1))]
+        if k:
+            g["kal"]["ml"] = k
         for w in mine:
             if w.get("kind") in ("spread", "total") and w["ask"] - w["bid"] <= 10:
                 if w["kind"] == "total" or w["team"] == code:
