@@ -1790,7 +1790,8 @@ def save_log(log):
     """One pick a line, so a change is easy to read on GitHub."""
     row = lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":"))
     with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as h:
-        h.write('{"rules":' + row(log["rules"]) + ',\n"summary":' + row(log["summary"]) + ',\n"archive":' + row(log.get("archive", {})) + ',\n"picks":[\n' + ",\n".join(map(row, log["picks"])) + "\n]}\n")
+        games = ",\n".join(row(k) + ":" + row(v) for k, v in log.get("game_snapshots", {}).items())
+        h.write('{"rules":' + row(log["rules"]) + ',\n"summary":' + row(log["summary"]) + ',\n"archive":' + row(log.get("archive", {})) + ',\n"game_summary":' + row(log.get("game_summary", {})) + ',\n"game_archive":' + row(log.get("game_archive", {})) + ',\n"game_snapshots":{\n' + games + '\n},\n"picks":[\n' + ",\n".join(map(row, log["picks"])) + "\n]}\n")
     os.replace(LOG_FILE + ".tmp", LOG_FILE)
 
 
@@ -1946,6 +1947,112 @@ def grade_pending_picks(hist):
     return n, sum(g == "bad" for g in games.values())
 
 
+GAME_SIDES = {"sharp": lambda p: p["sharp"], "graded": lambda p: p["model"] in GOOD}
+GOOD = ("A+", "A", "A-", "B+", "B")  # the model grades that make a game pick
+SNAP = ("book", "odds", "fd", "pin", "odds_at", "fair", "fair_from", "kalshi", "moves", "gap", "split", "grade")
+
+
+def game_picks(s):
+    """The game picks in a snapshot: every side with a Sharp money badge, and every side graded B or higher. One pick when both agree, two when
+    the sharp money is on the other side from the grade. The chance is the sportsbook's own, without its margin."""
+    out = []
+    for kind, x in (s.get("grade") or {}).items():
+        one, two = ("Over", "Under") if kind == "total" else (s["home"], s["away"])
+        o = next((o for n, o in (("Pinnacle", s.get("pin")), ("FanDuel", s.get("fd")), (s.get("book"), s.get("odds"))) if n == x["book"] and o), None)
+        price = (o or {}).get({"ml": "ml", "spread": "spreadOdds", "total": "totalOdds"}[kind])
+        sp = (s.get("split") or {}).get(kind)
+        for side in dict.fromkeys([x["side"]] * (x["g"] in GOOD) + [x["sharp"]] * bool(x["sharp"])):
+            i, same = 0 if side == one else 1, side == x["side"]
+            out.append(dict(kind=kind, side=side, line=x["line"] if same or kind != "spread" else -x["line"] or 0, book=x["book"], price=price and price[i], chance=round(no_vig(price[i], price[1 - i]), 4) if price and all(price) else .5,
+                            model=x["g"] if same else None, score=x["s"] if same else None, sharp=side == x["sharp"], edge=round(sp[i][1] - sp[i][0], 1) if sp else None, grade="PENDING"))
+    return out
+
+
+def game_result(kind, side, line, home, final):
+    """WIN, LOSS or PUSH for one side of a finished game. final is [home, away], overtime and shootout included, as sportsbooks count it."""
+    h, a = final
+    x = (h + a - line) * (1 if side == "Over" else -1) if kind == "total" else (h - a if side == home else a - h) + (line or 0)
+    return "WIN" if x > 0 else "LOSS" if x < 0 else "PUSH"
+
+
+def closing_lines(j):
+    """The last DraftKings line in ESPN's game summary, in the same shape as the schedule's odds."""
+    o = next(iter(j.get("pickcenter") or []), None)
+    if not o:
+        return {}
+    t = [o.get(k) or {} for k in ("homeTeamOdds", "awayTeamOdds")]
+    odds = dict(ml=[x.get("moneyLine") for x in t], spread=o.get("spread"), spreadOdds=[x.get("spreadOdds") for x in t], total=o.get("overUnder"), totalOdds=[o.get("overOdds"), o.get("underOdds")])
+    return dict(book=(o.get("provider") or {}).get("name"), odds=odds) if any(odds["ml"]) or odds["spread"] is not None else {}
+
+
+def save_games(games):
+    """Keeps each game's lines, Kalshi prices, grades and bet splits in picks_log.json. They follow the board until the game starts, then stay
+    as they are, and its picks are graded on the final score. Never touches the player picks. Returns games saved, games graded and games that could not be read."""
+    log = load_log()
+    S, by, saved, graded = log.setdefault("game_snapshots", {}), {g["id"]: g for g in games}, 0, 0
+    base = lambda g: dict(league=g["sport"], date=us_day(g["start"]), start=g["start"], home=g["home"], away=g["away"])
+    for g in games:
+        old = S.get(g["id"])
+        if g["state"] != "pre" or not g.get("grade") and old and old["start"] == g["start"]:  # a run with no odds keeps the last ones
+            continue
+        if NOW < when(g["start"]) and (g.get("grade") or g.get("kalshi")):  # ESPN can say "pre" for a few minutes after the start
+            S[g["id"]] = s = dict(base(g), saved_at=stamp(), **{k: g[k] for k in SNAP if g.get(k)})
+            s["picks"] = game_picks(s)
+            saved += 1
+    # Finished games: the score comes from the schedule, or from ESPN's summary once the game has left it
+    due = [i for i, s in S.items() if "final" not in s and "off" not in s and when(s["start"]) <= NOW and by.get(i, {"state": "post"})["state"] == "post"]
+    bare = [g["id"] for g in games if g["state"] == "post" and g["id"] not in S]  # never seen before the start: the closing line only
+    ask = [i for i in due if i not in by] + bare
+
+    def read(i):
+        try:
+            return espn(f"{LEAGUE[S[i]['league'] if i in S else by[i]['sport']]}/summary?event={i}")
+        except (OSError, ValueError, KeyError):
+            return None
+
+    with ThreadPoolExecutor(8) as ex:
+        got = dict(zip(ask, ex.map(read, ask)))
+    for i in due + bare:
+        g, j = by.get(i), got.get(i)
+        if i in ask and j is None:
+            continue
+        if g:
+            score, word = g["score"], g.get("detail") or ""
+        else:
+            c = j["header"]["competitions"][0]
+            kind, t = c["status"]["type"], {q["homeAway"]: q for q in c["competitors"]}
+            word = " ".join(str(kind.get(k) or "") for k in ("name", "detail"))
+            if kind.get("state") != "post":
+                continue
+            score = [num(t[s].get("score")) for s in ("home", "away")]
+        if i not in S:
+            S[i] = dict(base(g), saved_at=None, picks=[], **closing_lines(j))
+        s = S[i]
+        if re.search(r"postpon|cancel|suspend|abandon", word, re.I):
+            s["off"] = word
+        else:
+            s["final"] = score
+        for p in s["picks"]:
+            p["grade"] = "VOID" if "off" in s else game_result(p["kind"], p["side"], p["line"], s["home"], score)
+        graded += 1
+    # After three days only the picks and the score are kept, and after 60 days only the records
+    ago = lambda n: (NOW.date() - dt.timedelta(n)).isoformat()
+    done = {i for i, s in S.items() if "final" in s or "off" in s}
+    old = [p for i in done if S[i]["date"] < ago(KEEP_DAYS) for p in S[i]["picks"]]
+    if old:
+        log["game_archive"] = {k: tally([p for p in old if f(p)], log.get("game_archive", {}).get(k)) for k, f in GAME_SIDES.items()}
+    for i in done:
+        if S[i]["date"] < ago(KEEP_DAYS) or S[i]["date"] < ago(3) and not S[i]["picks"]:
+            del S[i]
+        elif S[i]["date"] < ago(3):
+            for k in SNAP:
+                S[i].pop(k, None)
+    log["game_snapshots"] = dict(sorted(S.items(), key=lambda x: (x[1]["start"], x[0]), reverse=True))
+    log["game_summary"] = {k: tally([p for s in S.values() for p in s["picks"] if f(p)], log.get("game_archive", {}).get(k)) for k, f in GAME_SIDES.items()}
+    save_log(log)
+    return saved, graded, sum(j is None for j in got.values())
+
+
 def main():
     t0 = time.time()
     path = lambda f: os.path.join(HERE, f)
@@ -2070,6 +2177,11 @@ def main():
         note("Graded results", not bad, f"{new} new picks, {done} graded" + (f". {bad} games could not be read, trying again next run" if bad else ""))
     except Exception as e:  # nothing here may stop the page
         note("Graded results", False, f"{type(e).__name__}: {e}. The log was left as it was")
+    try:
+        kept, done, bad = save_games(games)
+        note("Game snapshots", not bad, f"{kept} games saved before the start, {done} finished" + (f". {bad} could not be read, trying again next run" if bad else ""))
+    except Exception as e:
+        note("Game snapshots", False, f"{type(e).__name__}: {e}. The saved games were left as they were")
     data.update(last_updated=stamp(), seconds=round(time.time() - t0), status=status, mlb_next=mlb_next, kalshi_at=kat, credits={k: {q: v.get(q) for q in ("left", "at", "allow", "spent")} for k, v in hist.get("credits", {}).items()}, forced=FORCE,
                 paid_at={"parlay": {L: x.get("at") for L, x in hist["odds"]["parlay"].items()}, "main": {L: x["at"] for L, x in hist["odds"]["main"].items()}})
     write("history.json", hist)
