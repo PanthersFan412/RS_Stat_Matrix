@@ -974,9 +974,14 @@ def find_game(games, L, home, away, start=None):
 
 
 def tonight(games):
-    """Games that have not started on the current US slate. A sport with none costs nothing."""
+    """Games that have not started on the current US slate, which runs until 10:00 UTC. A sport with none costs nothing. When the last of them
+    has started, Run workflow moves on to the next day that has games."""
     end = (NOW - dt.timedelta(hours=10)).replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(hours=34)
-    return [g for g in games if g["state"] == "pre" and NOW < when(g["start"]) < end]
+    ahead = sorted((g for g in games if g["state"] == "pre" and when(g["start"]) > NOW), key=lambda g: when(g["start"]))
+    if FORCE and ahead:
+        while when(ahead[0]["start"]) >= end:
+            end += dt.timedelta(days=1)
+    return [g for g in ahead if when(g["start"]) < end]
 
 
 def two_way(rows, over, under):
