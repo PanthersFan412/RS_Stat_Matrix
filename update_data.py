@@ -1549,7 +1549,53 @@ def game_script(L, p, away, line, role):
     return []
 
 
-def model_projection(L, E, p, g, team, opp, rival=None, script=()):
+def playing_time(hist, games, inj):
+    """NHL ice time and NBA minutes from formulas.py: {(league, player id): dict(t=minutes, ...)}. Empty when anything goes wrong, and then the averages
+    of build() are used as before. It may never stop the page."""
+    try:
+        import formulas
+        ask, main = [], hist["odds"]["main"]
+        for L in ("NHL", "NBA"):
+            S, R, first = hist[L], hist.get("rosters", {}).get(L) or {"on": {}}, {}
+            squad, big, gone = collections.defaultdict(dict), set(), set()
+            for k, p in S["p"].items():
+                i, t = k.lstrip("pkd"), R["on"].get(k.lstrip("pkd"), p["t"] if not R["on"] else None)
+                if p["k"] != "S" or not t or max(p["c"], key=p["c"].get) == "G" and L == "NHL":
+                    continue
+                squad[t][i] = p["n"]
+                if max(p["c"], key=p["c"].get) in ("C", "F", "PF"):
+                    big.add(i)
+                if health(inj[L], dict(p, t=t), S["teams"]) == "out":
+                    gone.add(i)
+            for g in sorted(games, key=lambda g: g["start"]):
+                if g["sport"] == L:
+                    now = [t for t in (g["home"], g["away"]) if t in S["teams"] and g["state"] == "pre" and first.setdefault(t, g["id"]) == g["id"]]
+                    spread, total, _, both = lines_of(g, main)
+                    h, a = (implied(both[0]), implied(both[1])) if both else (None, None)
+                    ask.append(dict({k: g[k] for k in ("sport", "id", "home", "away", "homeName", "awayName", "start", "state")}, now=now, spread=spread, total=total, p=h / (h + a) if both else None, squad=squad, out=gone, big=big))
+        found, said, misses = formulas.run(hist, ask, NOW)
+        for x in said:
+            note(*x)
+        return dict(found=found, misses=misses, f=formulas.VERSION, over=formulas.over)
+    except Exception as e:
+        note("Playing time formulas", False, f"{type(e).__name__}: {e}. Using the old averages")
+        return dict(found={}, misses=[], f=0, over=None)
+
+
+def minutes_script(L, p, script, tm, out):
+    """The moves that are left once the formula has set the minutes: blowouts, close games and missing teammates are already in it. Adds a note when the minutes
+    are well off the player's usual. Returns (moves to apply, moves to show)."""
+    script = [[*x[:2], [k for k in x[2] if k != "toi"], *x[3:]] for x in script if not (L == "NBA" and x[0].startswith(("Blowout", "Shootout")))]
+    use = lambda v: sum(q[3] for q in v) / max(1, len(v))
+    usual = WINDOW["season"] * p["u"] + WINDOW["l10"] * use(p["kept"][:10]) + WINDOW["l5"] * use(p["kept"][:5])
+    pct = round((tm["t"] / max(.1, usual) - 1) * 100, 1)
+    if abs(pct) < 1:
+        return script, script
+    why = f"{tm['t']:.1f} {VOLUME_WORD[L]} projected, next to {usual:.1f} usually" + (f", with {names(out)} out" if out else "")
+    return script, script + [[f"{'Ice time' if L == 'NHL' else 'Minutes'} {pct:+g}%", pct, [c for c in COL[L]["S"] if c != "pm"], why, int(bool(out))]]
+
+
+def model_projection(L, E, p, g, team, opp, rival=None, script=(), tm=None):
     """The parts of a player's next game as lines of stats: base, def, env, h2h, side and the weighted total."""
     c, away, G = COL[L][p["k"]], g["home"] != team, p["kept"]
     n, use = len(c), p["k"] == "S" and L in ("NBA", "NHL")
@@ -1624,6 +1670,10 @@ def model_projection(L, E, p, g, team, opp, rival=None, script=()):
     total = [sum(FACTOR[q] * out[q][j] for q in FACTOR) for j in range(n)]
     for _, pct, stats, *_ in script:
         total = [x * (1 + pct / 100) if k in stats else x for x, k in zip(total, c)]
+    if tm and use:  # the same rates over the minutes the formula expects tonight
+        q, fixed = within(tm["t"] / max(.1, mins), .5, 2), {"toi": tm["t"], "pptoi": tm.get("pp")}
+        on = lambda v: v and [fixed[k] if fixed.get(k) is not None else x if k == "pm" else x * q for x, k in zip(v, c)]
+        out, h2h, ha, total = {k: on(v) for k, v in out.items()}, on(h2h), on(ha), on(total)
     return dict(out, h2h=h2h, side=ha, met=len(met), total=total)
 
 
@@ -1786,7 +1836,9 @@ def no_vig(o, u):
 LOG_FILE = os.path.join(HERE, "picks_log.json")
 KEEP_DAYS = 60  # older graded picks are folded into the records, so the file stays small enough to load on a phone
 TIERS = {"smash_spot": "Smash Spot", "core_play": "Core Play", "floor_clear": "Floor Clear", "good_lean": "Good Lean"}
-GROUPS = {"overall": lambda p: True, **{k: lambda p, name=name: p["tier"] == name for k, name in TIERS.items()}}
+MINUTES = lambda p: p["league"] in ("NBA", "NHL") and p["prop_type"] != "sv"  # props that depend on the playing time formulas of 1 January 2027
+GROUPS = {"overall": lambda p: True, **{k: lambda p, name=name: p["tier"] == name for k, name in TIERS.items()},
+          "old_minutes": lambda p: MINUTES(p) and "f" not in p, "new_minutes": lambda p: MINUTES(p) and bool(p.get("f"))}
 
 
 RULES = 2                             # goes up when the tier rules change, so the picks already logged are sorted again
@@ -1886,7 +1938,7 @@ def props_to_log(rated, smash):
             spot[id(one)] = True
     out = []
     for r in rated:
-        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status", "spread", "gtd", "trim", "m")}
+        base = {k: r[k] for k in ("date", "league", "game_id", "player_id", "player_name", "team", "opponent", "prop_type", "prop", "line", "line_from", "game_status", "spread", "gtd", "trim", "m")} | {"f": r.get("f")}
         for side, clear, rating, smashed in (("Over", r["low"] > r["line"], r["rating"], id(r) in spot or (r["league"], r["p"], r["game_id"]) in hot and (r["low"] > r["line"] or (r["rating"] or 0) >= 7)), ("Under", r["high"] < r["line"], None, False)):
             tags = ["Floor Clear"] * clear + ["Smash Spot"] * smashed
             out.append(dict(base, side=side, rating=rating, tags=tags, chance=round(r["over"] if side == "Over" else 1 - r["over"], 4)))
@@ -1909,12 +1961,13 @@ def lock_qualifying_picks(current_props):
         if not x["tier"] or x["game_status"] != "pre":
             continue
         i = f"{x['league']}_{x['game_id']}_{x['player_id']}_{x['prop_type']}" + ("_under" if x["side"] == "Under" else "")
-        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, tier=x["tier"], spread=x["spread"], gtd=x["gtd"], trim=x["trim"], updated_at=now)
+        live = dict(date=x["date"], team=x["team"], opponent=x["opponent"], line=float(x["line"]), line_from=x["line_from"], rating=float(x["rating"] or 0), chance=x["chance"], qualifiers=why, tier=x["tier"], spread=x["spread"], gtd=x["gtd"], trim=x["trim"], updated_at=now, **({"f": x["f"]} if x.get("f") is not None else {}))  # f: which playing time formula was used, 0 for none
         if i not in have:
             have[i] = dict(pick_id=i, league=x["league"], game_id=str(x["game_id"]), player_id=str(x["player_id"]), player_name=x["player_name"], prop_type=x["prop_type"], prop=x["prop"], side=x["side"],
                            actual=None, dnp=False, grade="PENDING", locked_at=now, **live)
             new += 1
         elif have[i]["grade"] == "PENDING":
+            have[i].pop("f", None)
             have[i].update(live)
         seen[i] = have[i]
     # A pick that has dropped off the board gives up its Smash Spot once another of the player's props holds it
@@ -2228,7 +2281,7 @@ def main():
     except Exception as e:
         note("Action Network", False, f"{e if isinstance(e, ApiError) else type(e).__name__}. Grades leave out the money split")
     # 6. Match everything
-    data = build(hist, sp, games, inj, props, wins)
+    data = build(hist, sp, games, inj, props, wins, playing_time(hist, games, inj))
     # 7. Log the picks that qualify and grade the ones whose games are over
     rated = data.pop("rated")
     try:
@@ -2377,7 +2430,8 @@ def missing(L, P, inj, teams):
     return {t: min(1, sum(x for x, off in v if off) / max(.1, sum(sorted((x for x, _ in v), reverse=True)[:top]))) for t, v in team.items()}
 
 
-def build(hist, sp, games, inj, props, wins):
+def build(hist, sp, games, inj, props, wins, pt=None):
+    pt = pt or dict(found={}, misses=[], f=0, over=None)
     leagues, lines, mkts, extras, rated = {}, [], [], [], []
     flags = {"power": [], "flex": [], "value": [], "goblin": [], "demon": [], "smash": []}
     odds, snap, t_now = hist["odds"], hist.setdefault("snap", {}), round(NOW.timestamp() / 60)
@@ -2530,20 +2584,32 @@ def build(hist, sp, games, inj, props, wins):
                 script = game_script(L, p, g["home"] != p["t"], lines_of(g, odds["main"]), role.get(p["id"]))
                 script = script + rest_script(L, p, *g["b2b"][::1 if g["home"] == p["t"] else -1])
                 split = lost_with.get(ix[p["id"], p["k"]], [])
+                tm = pt["found"].get((L, p["id"])) if p["k"] == "S" else None
                 if split:
-                    move = teammate_move(L, p, split)
+                    move = None if tm else teammate_move(L, p, split)
                     p["wo"] = [dict(n=names(P[k]["n"] for k in x["k"]), g=x["g"], og=x["og"], w=[round(v, 2) for v in x["w"]], o=x["o"] and [round(v, 2) for v in x["o"]], **({"on": 1} if move and move[1] is x else {})) for x in split]
                     if move and move[0]:
                         script = script + [[f"Teammate out {move[0]:+g}%", move[0], [c for c in cols["S"] if c != "pm"], f"{names(P[k]['n'] for k in move[1]['k'])} out: {move[1]['w'][0]:.1f} {VOLUME_WORD[L]} in {move[1]['g']} games without, counted at half weight and capped at 10%", 1]]
-                if script:
-                    p["sc"] = script
-                x = model_projection(L, E, p, g, p["t"], opp, script=script, rival=next((q for q in P if st and q["k"] == "G" and q["t"] == opp and clean(q["n"]) == clean(st[0])), None))
+                show = script
+                if tm:
+                    p["tm"] = [round(tm[k], 2) if k in tm else None for k in ("t", "ev", "pp", "sh", "miss")] + [tm.get("src")]
+                    script, show = minutes_script(L, p, script, tm, [P[k]["n"] for k in split[0]["k"]] if split else [])
+                if show:
+                    p["sc"] = show
+                x = model_projection(L, E, p, g, p["t"], opp, script=script, tm=tm, rival=next((q for q in P if st and q["k"] == "G" and q["t"] == opp and clean(q["n"]) == clean(st[0])), None))
                 p["x"] = [[round(v, 3) for v in x[k]] if x[k] else 0 for k in ("total", "base", "def", "env", "side", "h2h")]
                 p["h"] = p["met"]
                 p["met"] = x["met"]
 
         def projection(i, key):
             return dot([MARKETS[L][key][2].get(c, 0) for c in cols[P[i]["k"]]], P[i]["x"][0])
+
+        def own_chance(i, key, m, line, M):
+            """Our own chance of going over. Ice time has its own, from how far the formula missed in past games."""
+            tm = P[i].get("tm")
+            if key == "toi" and tm and tm[4]:
+                return pt["over"]({"z": pt["misses"]}, tm[0], tm[4], line)
+            return model_at(L, P[i], key, phi[key], m, line, M) if M else log_chance(m, spread(L, P[i], key, phi[key], m), line)
 
         board = {}
         for (i, key), rows in found.items():
@@ -2553,8 +2619,8 @@ def build(hist, sp, games, inj, props, wins):
         # one way across the whole board, the stat is not counted the way we think. Those lines are shown but not flagged.
         fits = {}
         for key in OWN[L]:
-            c = sorted(log_chance(m, spread(L, P[i], key, phi[key], m), x[0][0]) for (i, k), x in board.items() if k == key and x[0] for m in [projection(i, key)])
-            fits[key] = .47 <= c[len(c) // 2] <= .53 if len(c) >= 4 else True
+            c = sorted(own_chance(i, key, m, x[0][0], None) for (i, k), x in board.items() if k == key and x[0] for m in [projection(i, key)])
+            fits[key] = .47 <= c[len(c) // 2] <= .53 or key == "toi" and bool(pt["f"]) and .4 <= c[len(c) // 2] <= .6 if len(c) >= 4 else True
         for i, key in sorted(set(steps) | set(board) | set(books) | set(ladder)):
             p = P[i]
             g, opp = nxt[p["t"]]
@@ -2604,18 +2670,18 @@ def build(hist, sp, games, inj, props, wins):
             rows += [("PrizePicks", *x, k) for k, q in (("G", low), ("D", high)) for x in q]
             # One standard line for each prop goes to the results log. Goblins and demons are left out, because they win more or less often by design
             for app, line, at, only, tag in rows[:1] if not rows or rows[0][4] not in ("G", "D") else ():
-                f = (fair_over(M, line, phi[key], skip=app) or [model_at(L, p, key, phi[key], m, line, M)])[0]
+                f = (fair_over(M, line, phi[key], skip=app) or [own_chance(i, key, m, line, M)])[0]
                 if gone or net == "bench" or abs(f - .5) > (.15 if app == "Kalshi" else .25):
                     continue
                 sp_rank = ((sp or {}).get("t", {}).get(key, {}).get(opp, {}).get(p["p"]) or [None, None])[1] if L == "NHL" else None  # the page ranks NHL skaters with Shot Propz's tables
-                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], gtd=state[i] == "gtd", trim=bool(g.get("heavy")) and key in TRIM[L], m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]},
+                rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], gtd=state[i] == "gtd", trim=bool(g.get("heavy")) and key in TRIM[L], m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]}, f=None if L not in ("NBA", "NHL") or p["k"] != "S" else pt["f"] if p.get("tm") else 0,
                                   game_status="pre" if g["state"] == "pre" and when(g["start"]) > dt.datetime.now(dt.timezone.utc) else "live", over=f, low=m - se, high=m + se,
                                   rating=grade_over([dot(vec, x[4:]) for x in p["g"][:20]], [dot(vec, x[4:]) for x in p["h"]], line, sp_rank or rank, 32 if sp_rank else len(give))))
             for app, line, at, only, tag in rows:
                 got = fair_over(M, line, phi[key], skip=app)
                 if not got and app == "FanDuel":
                     continue  # nothing independent to compare its price with
-                mine = model_at(L, p, key, phi[key], m, line, M)
+                mine = own_chance(i, key, m, line, M)
                 f, basis, sure = got or (mine, "our projection", False)
                 side, c = ("Over", f) if (only == "O" if tag in ("G", "D") else f >= .5) else ("Under", 1 - f)
                 row = dict(m=len(mkts) - 1, line=line, src=app, at=at, basis=basis, sure=sure, flag=None)
@@ -2745,7 +2811,7 @@ def build(hist, sp, games, inj, props, wins):
         flags[k].sort(key=lambda r: -r["chance"])
     flags["smash"].sort(key=lambda r: -r["points"])
     markets = {L: {k: dict(label=m[0], kind=m[1], own=k in OWN[L], v=[m[2].get(c, 0) for c in COL[L][m[1]]], names=m[3]) for k, m in M.items()} for L, M in MARKETS.items()}
-    return dict(v=4, missed=missed, splits_at=hist.get("splits", {}).get("at"), days=days, markets=markets, leagues=leagues, games=games, inj=inj, mkts=mkts, lines=lines, extras=[x[3] for x in extras], flags=flags, rated=rated, shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
+    return dict(v=4, missed=missed, splits_at=hist.get("splits", {}).get("at"), days=days, markets=markets, leagues=leagues, games=games, inj=inj, mkts=mkts, lines=lines, extras=[x[3] for x in extras], flags=flags, rated=rated, ice=pt["misses"], shotpropz=sp and {"at": sp["at"], "t": sp["t"]})
 
 
 if __name__ == "__main__":
