@@ -10,7 +10,7 @@ on:
         type: choice
         default: "ParlayAPI only"
         options:
-          - "ParlayAPI only"   # PrizePicks and FanDuel props; spends no Odds API credits and keeps its last prices
+          - "ParlayAPI only"   # PrizePicks and FanDuel props for every upcoming game on the site, 5 credits a sport; no Odds API credits
           - "Both feeds"       # also The Odds API: game odds and extra props
           - "Automatic"        # what the site's own runs use: paid feeds only on their evening schedule
   push:
@@ -40,8 +40,14 @@ jobs:
           fetch-depth: 2
  
       - name: Fetch new data
-        run: python3 update_data.py
+        run: |
+          if [ "$FEEDS" = "ParlayAPI only" ]; then   # the same script, asked for every upcoming game instead of only the next day's
+            python3 -c 'import update_data as u; u.tonight = lambda games: [g for g in games if g["state"] == "pre" and u.when(g["start"]) > u.NOW]; u.main()'
+          else
+            python3 update_data.py
+          fi
         env:
+          FEEDS: ${{ inputs.feeds }}
           ODDS_API_KEY: ${{ inputs.feeds != 'ParlayAPI only' && secrets.ODDS_API_KEY || '' }}   # left out, the script skips this feed and keeps its last prices
           PARLAY_API_KEY: ${{ secrets.PARLAY_API_KEY }}
           FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.feeds != 'Automatic' }}   # "Run workflow" reads the odds at once
