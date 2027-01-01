@@ -1747,7 +1747,9 @@ def mean_at(line, p, ratio):
 def shift(line0, p0, ratio, line):
     """Carries a chance from one line to another: finds the average that agrees with it at line0, then reads the new line."""
     m = mean_at(line0, p0, ratio)
-    return min(.985, max(.015, chance_over(m, ratio * m, line)))
+    lg = lambda x: math.log(min(.99, max(.01, x)) / (1 - min(.99, max(.01, x))))
+    c = lg(chance_over(m, ratio * m, line)) + lg(p0) - lg(chance_over(m, ratio * m, line0))  # no average fits exactly where the bell curve takes over, so start from the price itself
+    return min(.985, max(.015, 1 / (1 + math.exp(-c))))
 
 
 def fair_over(M, line, ratio, skip=None):

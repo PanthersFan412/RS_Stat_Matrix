@@ -115,7 +115,7 @@ function chanceOver(m, v, line) {
 // The average whose chance of going over a line is p
 function meanAt(line, p, ratio) { let a = .01, b = Math.max(6, line * 6); for (let i = 0; i < 50; i++) { const m = (a + b) / 2; chanceOver(m, ratio * m, line) < p ? a = m : b = m; } return (a + b) / 2; }
 // Carries a chance from one line to another: finds the average that agrees with it at the first line, then reads the new one
-function shift(l0, p0, ratio, line) { const m = meanAt(l0, p0, ratio); return Math.min(.985, Math.max(.015, chanceOver(m, ratio * m, line))); }
+function shift(l0, p0, ratio, line) { const m = meanAt(l0, p0, ratio), lg = x => { x = Math.min(.99, Math.max(.01, x)); return Math.log(x / (1 - x)); }, c = lg(chanceOver(m, ratio * m, line)) + lg(p0) - lg(chanceOver(m, ratio * m, l0)); return Math.min(.985, Math.max(.015, 1 / (1 + Math.exp(-c)))); }
 /* Same as fair_over in update_data.py. M: {k: Kalshi's [strike, chance] steps, pin and fd: [line, chance without margin, over odds, under odds, time]}.
    alt: a book's other lines, [line, chance, over odds, under odds, book].
    Order: Pinnacle or FanDuel at this exact line, then Kalshi, then a one-sided FanDuel price at this line, then a book's nearest line. */
