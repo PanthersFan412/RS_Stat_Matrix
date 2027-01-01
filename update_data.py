@@ -1919,6 +1919,11 @@ def grade_over(past, met, line, rank, of):
     return math.floor((1 + 9 * min(1, max(0, (x - .2) / .6))) * 10 + .5) / 10
 
 
+def grade_ice(chance):
+    """The rating of an ice time over when the formula gives its chance: on the same scale, 50% is 5.5, 60% is 7.0 and 80% is 10. Form and matchup say little about ice time."""
+    return math.floor((1 + 9 * min(1, max(0, (chance - .2) / .6))) * 10 + .5) / 10
+
+
 def headline(L, p):
     """The prop that carries a Smash Spot even when nothing else about it qualifies. The spot is about fantasy points, so that comes first, then the position's main stat."""
     if p["k"] == "G":
@@ -2676,7 +2681,7 @@ def build(hist, sp, games, inj, props, wins, pt=None):
                 sp_rank = ((sp or {}).get("t", {}).get(key, {}).get(opp, {}).get(p["p"]) or [None, None])[1] if L == "NHL" else None  # the page ranks NHL skaters with Shot Propz's tables
                 rated.append(dict(date=us_day(g["start"]), league=L, game_id=g["id"], player_id=p["id"], player_name=p["n"], team=p["t"], opponent=opp, prop_type=key, prop=MARKETS[L][key][0], line=line, line_from=app, spread=lines_of(g, odds["main"])[0], gtd=state[i] == "gtd", trim=bool(g.get("heavy")) and key in TRIM[L], m=len(mkts) - 1, p=i, player={"k": p["k"], "p": p["p"]}, f=None if L not in ("NBA", "NHL") or p["k"] != "S" else pt["f"] if p.get("tm") else 0,
                                   game_status="pre" if g["state"] == "pre" and when(g["start"]) > dt.datetime.now(dt.timezone.utc) else "live", over=f, low=m - se, high=m + se,
-                                  rating=grade_over([dot(vec, x[4:]) for x in p["g"][:20]], [dot(vec, x[4:]) for x in p["h"]], line, sp_rank or rank, 32 if sp_rank else len(give))))
+                                  rating=grade_ice(f) if key == "toi" and p.get("tm") else grade_over([dot(vec, x[4:]) for x in p["g"][:20]], [dot(vec, x[4:]) for x in p["h"]], line, sp_rank or rank, 32 if sp_rank else len(give))))
             for app, line, at, only, tag in rows:
                 got = fair_over(M, line, phi[key], skip=app)
                 if not got and app == "FanDuel":
