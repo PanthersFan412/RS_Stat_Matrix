@@ -41,11 +41,28 @@ jobs:
  
       - name: Fetch new data
         run: |
-          if [ "$FEEDS" = "ParlayAPI only" ]; then   # the same script, asked for every upcoming game instead of only the next day's
-            python3 -c 'import update_data as u; u.tonight = lambda games: [g for g in games if g["state"] == "pre" and u.when(g["start"]) > u.NOW]; u.main()'
-          else
-            python3 update_data.py
-          fi
+          python3 - <<'EOF'
+          # Runs update_data.py as it is. Only what is asked of ParlayAPI changes, so lines for later games stay on the site.
+          import os, sys; sys.path.insert(0, ".")
+          import update_data as u
+          one_page, next_day, pull, upcoming = u.paid, u.tonight, u.pull_parlay, []
+          def paid(api, path, hist, **q):   # ParlayAPI sends at most 10,000 props at a time, so ask for the rest when a page is full (3 more credits)
+              rows = one_page(api, path, hist, **q)
+              if api == "parlay" and path.endswith("/props") and isinstance(rows, list) and len(rows) >= 10000:
+                  try:
+                      rows = rows + one_page(api, path, hist, **q, offset=10000)
+                  except u.ApiError as e:
+                      print("second page:", e)
+              return rows
+          def tonight(games):   # "ParlayAPI only" reads every sport with a game coming up, other runs the sports that play next
+              upcoming[:] = [g for g in games if g["state"] == "pre" and u.when(g["start"]) > u.NOW]
+              return list(upcoming) if os.environ.get("FEEDS") == "ParlayAPI only" else next_day(games)
+          def pull_parlay(hist, slate, left):   # all upcoming games of those sports, at the same price as the next day's
+              sports = {g["sport"] for g in slate}
+              return pull(hist, [g for g in upcoming if g["sport"] in sports], left)
+          u.paid, u.tonight, u.pull_parlay = paid, tonight, pull_parlay
+          u.main()
+          EOF
         env:
           FEEDS: ${{ inputs.feeds }}
           ODDS_API_KEY: ${{ inputs.feeds != 'ParlayAPI only' && secrets.ODDS_API_KEY || '' }}   # left out, the script skips this feed and keeps its last prices
