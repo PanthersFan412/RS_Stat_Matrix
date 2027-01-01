@@ -46,14 +46,26 @@ jobs:
           import os, sys; sys.path.insert(0, ".")
           import update_data as u
           one_page, next_day, pull, upcoming = u.paid, u.tonight, u.pull_parlay, []
-          def paid(api, path, hist, **q):   # ParlayAPI sends at most 10,000 props at a time, so ask for the rest when a page is full (3 more credits)
-              rows = one_page(api, path, hist, **q)
-              if api == "parlay" and path.endswith("/props") and isinstance(rows, list) and len(rows) >= 10000:
-                  try:
-                      rows = rows + one_page(api, path, hist, **q, offset=10000)
-                  except u.ApiError as e:
-                      print("second page:", e)
-              return rows
+          def read(api, path, hist, q, tries=2):   # ParlayAPI sends at most 10,000 props at a time. When that is full, ask again with the kinds of prop in two halves
+              got = one_page(api, path, hist, **q)   # 3 credits
+              got = got if isinstance(got, list) else got.get("data") or got.get("props") or []
+              print(q["bookmakers"], path, len(got), "rows")
+              kinds = {}
+              for x in got:
+                  kinds[str(x.get("market_key"))] = kinds.get(str(x.get("market_key")), 0) + 1
+              if len(got) < 10000 or not tries or len(kinds) < 2:
+                  return got
+              halves = [[0, []], [0, []]]
+              for k, n in sorted(kinds.items(), key=lambda x: -x[1]):
+                  h = min(halves, key=lambda x: x[0])
+                  h[0] += n
+                  h[1].append(k)
+              return [x for _, ks in halves for x in read(api, path, hist, {**q, "markets": ",".join(ks)}, tries - 1)]
+          def paid(api, path, hist, **q):   # NFL is the longest list, so each book is asked for by itself there
+              if api != "parlay" or not path.endswith("/props"):
+                  return one_page(api, path, hist, **q)
+              books = q["bookmakers"].split(",") if "nfl" in path else [q["bookmakers"]]
+              return [x for b in books for x in read(api, path, hist, {**q, "bookmakers": b})]
           def tonight(games):   # "ParlayAPI only" reads every sport with a game coming up, other runs the sports that play next
               upcoming[:] = [g for g in games if g["state"] == "pre" and u.when(g["start"]) > u.NOW]
               return list(upcoming) if os.environ.get("FEEDS") == "ParlayAPI only" else next_day(games)
@@ -109,8 +121,8 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           h=$(date -u +%-H)
-          # About every 11 minutes from 13:00 to 05:00 UTC, when games are near or on, and every half hour outside that
-          if [ "$h" -ge 13 ] || [ "$h" -lt 5 ]; then sleep 540; else sleep 1680; fi
+          # About every 11 minutes from 13:00 to 05:00 UTC, when games are near or on, and every 15 minutes outside that
+          if [ "$h" -ge 13 ] || [ "$h" -lt 5 ]; then sleep 540; else sleep 780; fi
           for try in 1 2 3 4 5; do
             newest=$(gh run list --workflow refresh.yml --limit 1 --json databaseId --jq '.[0].databaseId' || true)
             if [ -n "$newest" ] && [ "$newest" != "$GITHUB_RUN_ID" ]; then echo "A newer run is already going"; exit 0; fi
