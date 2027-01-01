@@ -1260,7 +1260,7 @@ def build_players(L, S, wanted=(), snaps=None):
         # Partial games. A player who is mostly on for short spells is simply used that way, so nothing is left out for them
         cut = [i for i, x in enumerate(G) if partial(L, p["k"], pos, x, (snaps or {}).get(f"{clean(p['n'])}|{x[0]}"))]
         off = [len(cut)] + [sum(c) for c in zip(*(G[i][3:] for i in cut))] if L == "NFL" and cut else (p.get("x") if L != "NFL" else None) or [0] * len(s)
-        short = off[0] * 2 > n or n - off[0] < 3
+        short = off[0] * 2 > n or n - off[0] < 3 or L == "NFL" and sum(i < 4 for i in cut) >= 2  # two of the last four: that is his role now
         if short:
             cut, off = [], [0] * len(s)
         full, s = n - off[0], [a - b for a, b in zip(s, off)]
@@ -1922,6 +1922,35 @@ def grade_over(past, met, line, rank, of):
 def grade_ice(chance):
     """The rating of an ice time over when the formula gives its chance: on the same scale, 50% is 5.5, 60% is 7.0 and 80% is 10. Form and matchup say little about ice time."""
     return math.floor((1 + 9 * min(1, max(0, (chance - .2) / .6))) * 10 + .5) / 10
+
+
+# Props nobody prices are built from what the market does price: its averages replace ours, and the numbers that go with them move along.
+# {stat: (the priced prop that moves it, how much of the move it takes)}. The shares come from 4,079 NBA and 956 NFL player games with Kalshi prices an hour before the start
+FOLLOWS = {"NBA": {"pts": ("pra", 1), "reb": ("pra", 1), "ast": ("pra", 1), "fgm": ("pts", 1), "ftm": ("pts", 1), "fta": ("pts", 1), "fga": ("pts", .5), "fg3": ("pts", .5), "fg3a": ("fg3", .5), "oreb": ("reb", 1), "dreb": ("reb", 1), "tov": ("pts", .5)},
+           "NHL": {"g": ("pts", 1), "a": ("pts", 1), "ppp": ("pts", 1)},
+           "NFL": {"recy": ("rec", 1), "rec": ("recy", 1), "tgt": ("rec", 1), "retd": ("recy", .5), "lrec": ("recy", .5), "ry": ("car", 1), "car": ("ry", .5), "rtd": ("ry", .5), "lrush": ("ry", .5), "ptd": ("py", 1), "cmp": ("py", 1), "att": ("py", .5)},
+           "MLB": {"r": ("hrr", 1), "rbi": ("hrr", 1)}}
+
+
+SKEW = {"NFL": {"recy": 1.15, "ry": 1.15}}  # a few long gains pull the average of these above the line that is even money: 34.7 yards against 29.1 and 48.5 against 42.0 in those games
+
+
+def from_market(L, cols, line, price):
+    """A projected line of stats with the market's averages in it, or None when the market prices nothing for the player. price: a prop's average, or None."""
+    own, out, seen = dict(zip(cols, line)), dict(zip(cols, line)), {}
+    for k in cols:
+        if k in MARKETS[L] and MARKETS[L][k][2] == {k: 1}:
+            m = price(k)
+            if m is not None:
+                out[k] = seen[k] = m * SKEW.get(L, {}).get(k, 1)
+    for k, (by, share) in FOLLOWS.get(L, {}).items():
+        if k in own and k not in seen and share:
+            m, mine = seen.get(by), dot([MARKETS[L][by][2].get(c, 0) for c in cols], line)
+            m = price(by) if m is None else m
+            if m is not None and mine > .05:
+                out[k] = own[k] * within(m / mine, .3, 2.5) ** share
+                seen.setdefault("~" + k, 1)
+    return [round(out[c], 3) for c in cols] if seen else None
 
 
 def headline(L, p):
@@ -2606,8 +2635,24 @@ def build(hist, sp, games, inj, props, wins, pt=None):
                 p["h"] = p["met"]
                 p["met"] = x["met"]
 
+        priced = lambda i, key: bool(steps.get((i, key)) or books.get((i, key)))
+
+        def market_mean(i, key):
+            """The average that agrees with the market's price nearest to even, when that price is not too lopsided to say much."""
+            b = books.get((i, key)) or {}
+            a = priced(i, key) and anchor({"pin": b.get("N"), "fd": b.get("F"), "k": [[l, *q] for l, q in sorted(steps.get((i, key), {}).items())]})
+            return mean_at(a[0], a[1], phi[key]) if a and .1 < a[1] < .9 else None
+
+        for i, p in enumerate(P):
+            if p.get("x") and p["k"] in "SG":
+                new = from_market(L, cols[p["k"]], p["x"][0], lambda key: market_mean(i, key) if key in MARKETS[L] and MARKETS[L][key][1] == p["k"] else None)
+                if new:
+                    p["mx"] = new
+
         def projection(i, key):
-            return dot([MARKETS[L][key][2].get(c, 0) for c in cols[P[i]["k"]]], P[i]["x"][0])
+            """Ours, or for a prop without a price of its own the one built from the market's other prices."""
+            p = P[i]
+            return dot([MARKETS[L][key][2].get(c, 0) for c in cols[p["k"]]], p["mx"] if "mx" in p and not priced(i, key) else p["x"][0])
 
         def own_chance(i, key, m, line, M):
             """Our own chance of going over. Ice time has its own, from how far the formula missed in past games."""
