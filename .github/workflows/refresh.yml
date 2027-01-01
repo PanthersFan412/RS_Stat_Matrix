@@ -2,8 +2,17 @@ name: Refresh data
  
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 minutes; GitHub can start late when it is busy
+    - cron: "*/15 * * * *"   # a backup: GitHub often starts these late, so each run also starts the next one (see "next" below)
   workflow_dispatch:         # adds the "Run workflow" button
+    inputs:
+      feeds:
+        description: "Which paid odds to read now"
+        type: choice
+        default: "ParlayAPI only"
+        options:
+          - "ParlayAPI only"   # PrizePicks and FanDuel props; spends no Odds API credits and keeps its last prices
+          - "Both feeds"       # also The Odds API: game odds and extra props
+          - "Automatic"        # what the site's own runs use: paid feeds only on their evening schedule
   push:
     branches: [main]
     paths: [index.html, update_data.py, .github/workflows/refresh.yml]
@@ -12,15 +21,15 @@ permissions:
   contents: write   # save data.json to the repository
   pages: write      # put the site online
   id-token: write   # required by GitHub Pages
- 
-concurrency:
-  group: refresh
-  cancel-in-progress: false
+  actions: write    # start the next run
  
 jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 14
+    concurrency:      # one refresh at a time
+      group: refresh
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -33,9 +42,9 @@ jobs:
       - name: Fetch new data
         run: python3 update_data.py
         env:
-          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          ODDS_API_KEY: ${{ inputs.feeds != 'ParlayAPI only' && secrets.ODDS_API_KEY || '' }}   # left out, the script skips this feed and keeps its last prices
           PARLAY_API_KEY: ${{ secrets.PARLAY_API_KEY }}
-          FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' }}   # "Run workflow" reads the odds at once
+          FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.feeds != 'Automatic' }}   # "Run workflow" reads the odds at once
  
       - name: Save the data to the repository
         run: |
@@ -61,4 +70,30 @@ jobs:
           path: _site
       - id: deploy
         uses: actions/deploy-pages@v4
+ 
+  # GitHub's own schedule leaves gaps of hours, so every run waits and then starts the next one.
+  # Only the newest run does this, so there is one chain. To stop it, disable this workflow in the Actions tab.
+  next:
+    needs: refresh
+    if: ${{ !cancelled() }}   # also after a failed refresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Wait, then start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          h=$(date -u +%-H)
+          # About every 11 minutes from 13:00 to 05:00 UTC, when games are near or on, and every half hour outside that
+          if [ "$h" -ge 13 ] || [ "$h" -lt 5 ]; then sleep 540; else sleep 1680; fi
+          for try in 1 2 3 4 5; do
+            newest=$(gh run list --workflow refresh.yml --limit 1 --json databaseId --jq '.[0].databaseId' || true)
+            if [ -n "$newest" ] && [ "$newest" != "$GITHUB_RUN_ID" ]; then echo "A newer run is already going"; exit 0; fi
+            if [ -n "$newest" ] && gh workflow run refresh.yml --ref "$BRANCH" -f feeds=Automatic; then exit 0; fi
+            sleep 30
+          done
+          echo "Could not start the next run. GitHub's own schedule will."
+          exit 1
  
