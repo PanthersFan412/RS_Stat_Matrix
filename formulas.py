@@ -103,7 +103,8 @@ class Ice:
     def team_rows(self, day, tm, opp, home, lineup, p, tot):
         """lineup: dict(R=[(pid, is_d)], L={pid: mates}, pp1=set, pk1=set). p: chance of winning. Returns {pid: features}."""
         P = {pid: self.one(pid, d, day, tm, home) for pid, d in lineup["R"]}
-        for d, want, per in ((0, 12, 3), (1, 6, 2)):
+        seven = sum(f["F"] == 0 for f in P.values()) >= 7   # 11 forwards and 7 defensemen
+        for d, want, per in ((0, 11 if seven else 12, 3), (1, 6, 2)):
             q = [f for f in P.values() if f["F"] != d]
             short = max(0, want - len(q)) if len(P) < 18 else 0   # somebody will be called in for a player who is out
             m = (sum(f["s_ev"] for f in q) + short * (.17 if not d else .27)) / per
@@ -496,7 +497,7 @@ def posted_lines(form, want, now):
             j = json.loads(re.search(r'__NEXT_DATA__"[^>]*>(.*?)</script>', call(f"https://www.dailyfaceoff.com/teams/{slug}/line-combinations", raw=True), re.S).group(1))["props"]["pageProps"]["combinations"]
             g = collections.defaultdict(list)
             for p in j["players"]:
-                if re.fullmatch("f[1-4]|d[1-3]|pp1|pk1", p["groupIdentifier"] or ""):
+                if re.fullmatch("f[1-4]|d[1-4]|pp1|pk1", p["groupIdentifier"] or ""):
                     g[p["groupIdentifier"]].append(p["name"])
             if sum(len(v) for k, v in g.items() if k[0] == "f") < 9 or sum(len(v) for k, v in g.items() if k[0] == "d") < 4:
                 return None
@@ -520,7 +521,8 @@ def lineup_of(I, form, tm, squad, out):
     """Tonight's lineup for Ice.team_rows, without the players who are out, and where it is from."""
     x, last = form["lines"].get(tm), I.up.get(tm)
     if x and us_day(x["up"]) > I.last.get(tm, ""):        # posted after the team's last game
-        names = [(n, k) for k, v in x["g"].items() if k[0] in "fd" for n in v]
+        full = sum(len(v) for k, v in x["g"].items() if k[0] == "f") >= 12   # then a seventh defenseman is only an extra
+        names = [(n, k) for k, v in x["g"].items() if k[0] in "fd" and not (k == "d4" and full) for n in v]
         people = {**({r[0]: r[2] for r in last["R"]} if last else {}), **squad}
         pid = {n: p or "x" + n for (n, _), p in zip(names, names_to([n for n, _ in names], people))}
         R, L = [], {}
